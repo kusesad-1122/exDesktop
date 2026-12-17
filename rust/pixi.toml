@@ -1,0 +1,12 @@
+[workspace]
+name = "exd-rs"
+channels = ["conda-forge"]
+platforms = ["osx-64", "osx-arm64"]
+
+[dependencies]
+cmake = ">=3.24,<5"
+ninja = ">=1.11,<2"
+gperf = ">=3.1,<4"
+pkg-config = ">=0.29,<1"
+openssl = ">=3,<4"
+zlib = ">=1.2,<2"

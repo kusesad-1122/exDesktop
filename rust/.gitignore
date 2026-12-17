@@ -1,0 +1,16 @@
+/target/
+/.pixi/
+/vendor/tdlib/
+# Local Telegram credentials, sessions and databases
+.env*
+TG_API_ID
+TG_API_HASH
+*.session*
+sessions/
+tdlib-data/
+tdata/
+*.sqlite*
+*.db
+*.db-*
+*.binlog
+*.log

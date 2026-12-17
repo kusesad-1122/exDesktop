@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/exd-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+exd-proto = { path = "crates/exd-proto" }
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
