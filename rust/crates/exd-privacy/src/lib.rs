@@ -83,7 +83,7 @@ impl PrivacyLayer {
     /// Build a layer using the current account's archive and native cache root.
     pub fn new(config: Privacy, account: Account, tdlib_dir: PathBuf) -> Self {
         Self {
-            config,
+            config: config.effective(),
             account,
             radar: Radar::default(),
             chats: HashMap::new(),
@@ -93,6 +93,7 @@ impl PrivacyLayer {
 
     /// Update runtime switches. Pending TTL actions are discarded when disabled.
     pub fn configure(&mut self, config: Privacy) {
+        let config = config.effective();
         if !config.save_ttl {
             self.captures.clear();
         }
@@ -102,6 +103,11 @@ impl PrivacyLayer {
     /// Replace the compiled keyword rules.
     pub fn set_radar(&mut self, radar: Radar) {
         self.radar = radar;
+    }
+
+    /// Set the explicit, account-scoped output directory for saved media.
+    pub fn set_media_folder(&mut self, folder: Option<PathBuf>) {
+        self.captures.set_destination(folder);
     }
 
     /// Check pasted data when the paste guard is enabled.

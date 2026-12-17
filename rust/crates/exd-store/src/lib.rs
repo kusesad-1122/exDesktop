@@ -159,3 +159,29 @@ mod tests {
         Ok(())
     }
 }
+
+/// Account information for the desktop account selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountInfo {
+    /// Local account index.
+    pub id: i64,
+    /// Display label, stored locally.
+    pub label: String,
+}
+
+impl Store {
+    /// List account labels ordered by their local account index.
+    pub async fn accounts(&self) -> Result<Vec<AccountInfo>> {
+        self.run(|db| {
+            let mut q = db.prepare("SELECT account_id,label FROM accounts ORDER BY account_id")?;
+            Ok(q.query_map([], |r| {
+                Ok(AccountInfo {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+}

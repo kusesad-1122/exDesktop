@@ -260,19 +260,28 @@ impl Account {
     }
     /// Explicit second deletion. Passing None removes all retained deletions in this chat only.
     pub async fn purge_deleted(&self, chat: i64, id: Option<i64>) -> Result<usize> {
+        self.purge_retained(Some(chat), id).await
+    }
+
+    /// Remove retained deletions across all conversations of this account.
+    pub async fn purge_all_deleted(&self) -> Result<usize> {
+        self.purge_retained(None, None).await
+    }
+
+    async fn purge_retained(&self, chat: Option<i64>, id: Option<i64>) -> Result<usize> {
         let account = self.id;
         const QUERY: &str = "DELETE
              FROM radar_hits
-             WHERE account_id=?1 AND chat_id=?2 AND (?3 IS NULL OR message_id=?3)
-             AND message_id IN (SELECT message_id
+             WHERE account_id=?1 AND (?2 IS NULL OR chat_id=?2) AND (?3 IS NULL OR message_id=?3)
+             AND (chat_id, message_id) IN (SELECT chat_id, message_id
              FROM deleted_messages
-             WHERE account_id=?1 AND chat_id=?2)";
+             WHERE account_id=?1 AND (?2 IS NULL OR chat_id=?2))";
         const QUERY_2: &str = "DELETE
              FROM message_archive
-             WHERE account_id=?1 AND chat_id=?2 AND (?3 IS NULL OR message_id=?3)
-             AND message_id IN (SELECT message_id
+             WHERE account_id=?1 AND (?2 IS NULL OR chat_id=?2) AND (?3 IS NULL OR message_id=?3)
+             AND (chat_id, message_id) IN (SELECT chat_id, message_id
              FROM deleted_messages
-             WHERE account_id=?1 AND chat_id=?2)";
+             WHERE account_id=?1 AND (?2 IS NULL OR chat_id=?2))";
         self.store
             .run(move |db| {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

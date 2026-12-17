@@ -69,6 +69,14 @@ async fn retained_content_and_fts() -> Result {
     assert!(a.message(-8, 1).await?.is_some());
     assert_eq!(a.search("initial".into(), 10).await?.len(), 1);
     assert_eq!(b.search("initial".into(), 10).await?.len(), 4);
+    a.mark_deleted(-9, vec![4], Deletion::Single, 8).await?;
+    b.mark_deleted(-9, vec![4], Deletion::Single, 8).await?;
+    a.archive(-7, 4, snap("same ID in another chat", 1)).await?;
+    assert_eq!(a.purge_all_deleted().await?, 2);
+    assert_eq!(a.purge_all_deleted().await?, 0);
+    assert!(a.message(-7, 4).await?.is_some() && b.message(-9, 4).await?.is_some());
+    assert!(a.message(-8, 1).await?.is_none() && a.message(-9, 4).await?.is_none());
+    assert!(a.search("elsewhere".into(), 10).await?.is_empty());
     Ok(())
 }
 #[tokio::test]

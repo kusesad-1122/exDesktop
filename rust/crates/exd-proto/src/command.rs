@@ -281,6 +281,10 @@ pub enum Command {
     CheckEmailCode(String),
     /// Add an MTProto proxy entry, optionally enabling it.
     AddProxy(MtprotoProxy, bool),
+    /// Stop routing this account through its current proxy.
+    DisableProxy,
+    /// Read the current account profile.
+    GetMe,
     /// Change local network availability. Useful for offline verification.
     SetNetworkAvailable(bool),
     /// Load more chats, causing ordering updates.
@@ -289,6 +293,25 @@ pub enum Command {
     GetChats(ChatList, u8),
     /// Fetch one chat's information.
     GetChat(i64),
+    /// Create or load the private chat with one user.
+    CreatePrivateChat(i64),
+    /// Search locally known Telegram contacts.
+    SearchContacts(String),
+    /// Read a contact's Telegram profile.
+    GetUser(i64),
+    /// Create a basic group with the selected contacts.
+    CreateGroup {
+        /// Name of the group.
+        title: String,
+        /// Invited contacts.
+        users: Vec<i64>,
+    },
+    /// Create a channel with public access configured separately.
+    CreateChannel(String),
+    /// Request online status updates for a visible chat.
+    OpenChat(i64),
+    /// Release the information subscription for a chat that is no longer visible.
+    CloseChat(i64),
     /// Fetch message history.
     GetChatHistory(HistoryQuery),
     /// Fetch a page of forum topics.
@@ -360,6 +383,8 @@ impl Command {
             Self::AddProxy(proxy, enable) => json!({
                 "@type":"addProxy","proxy":proxy.td_json(),"enable":enable,"comment":"exDesktop-rs"
             }),
+            Self::DisableProxy => json!({"@type":"disableProxy"}),
+            Self::GetMe => json!({"@type":"getMe"}),
             Self::SetNetworkAvailable(available) => json!({
                 "@type":"setNetworkType","type":{"@type":if available {"networkTypeOther"} else {"networkTypeNone"}}
             }),
@@ -370,6 +395,22 @@ impl Command {
                 json!({"@type":"getChats","chat_list":list,"limit":limit})
             }
             Self::GetChat(id) => json!({"@type":"getChat","chat_id":id}),
+            Self::CreatePrivateChat(user_id) => {
+                json!({"@type":"createPrivateChat","user_id":user_id,"force":false})
+            }
+            Self::SearchContacts(query) => {
+                json!({"@type":"searchContacts","query":query,"limit":60})
+            }
+            Self::GetUser(user_id) => json!({"@type":"getUser","user_id":user_id}),
+            Self::CreateGroup { title, users } => json!({
+                "@type":"createNewBasicGroupChat","title":title,"user_ids":users,"message_auto_delete_time":0
+            }),
+            Self::CreateChannel(title) => json!({
+                "@type":"createNewSupergroupChat","title":title,"is_channel":true,"is_forum":false,
+                "description":"","message_auto_delete_time":0,"for_import":false
+            }),
+            Self::OpenChat(chat_id) => json!({"@type":"openChat","chat_id":chat_id}),
+            Self::CloseChat(chat_id) => json!({"@type":"closeChat","chat_id":chat_id}),
             Self::GetChatHistory(q) => json!({
                 "@type":"getChatHistory","chat_id":q.chat_id,"from_message_id":q.from_message_id,
                 "offset":q.offset,"limit":q.limit,"only_local":q.only_local

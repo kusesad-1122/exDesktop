@@ -18,3 +18,7 @@ exd-tgws.workspace = true
 tempfile.workspace = true
 rpassword.workspace = true
 tracing-appender.workspace = true
+exd-ui.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+url.workspace = true

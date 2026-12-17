@@ -60,7 +60,7 @@ fn application_credentials() -> Result<ApiCredentials> {
     ApiCredentials::new(id, hash).map_err(|_| "invalid application credentials".into())
 }
 
-fn reject_workspace_path(root: &Path) -> Result {
+pub(crate) fn reject_workspace_path(root: &Path) -> Result {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)

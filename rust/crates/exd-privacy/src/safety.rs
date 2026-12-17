@@ -277,7 +277,7 @@ pub fn inspect_entities(text: &FormattedText) -> Vec<LinkWarning> {
             let (label, href) = match &e.kind {
                 TextEntityType::Url => ("", shown),
                 TextEntityType::TextUrl { url } => (shown, url.as_str()),
-                TextEntityType::Other => return None,
+                _ => return None,
             };
             let flags = inspect_link(label, href);
             (!flags.is_empty()).then_some(LinkWarning { span, flags })

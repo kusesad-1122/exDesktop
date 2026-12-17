@@ -18,7 +18,7 @@ struct Capture {
     expires_at: i64,
 }
 
-/// A completed local transfer within the current account's data directory.
+/// A completed local transfer saved in the current account's media directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedMedia {
     /// Original chat.
@@ -31,12 +31,14 @@ pub struct SavedMedia {
 
 pub(crate) struct Captures {
     tdlib_dir: PathBuf,
+    destination: Option<PathBuf>,
     pending: HashMap<i32, Vec<Capture>>,
 }
 impl Captures {
     pub fn new(tdlib_dir: PathBuf) -> Self {
         Self {
             tdlib_dir,
+            destination: None,
             pending: HashMap::new(),
         }
     }
@@ -119,7 +121,8 @@ impl Captures {
         };
         let root = self.tdlib_dir.clone();
         let source = PathBuf::from(&file.local.path);
-        let saved = tokio::task::spawn_blocking(move || save_all(&root, &source, jobs))
+        let dest = self.destination.clone();
+        let saved = tokio::task::spawn_blocking(move || save_all(&root, &source, dest, jobs))
             .await
             .map_err(io::Error::other)??;
         self.pending.remove(&file.id);
@@ -129,9 +132,18 @@ impl Captures {
     pub fn clear(&mut self) {
         self.pending.clear();
     }
+
+    pub fn set_destination(&mut self, destination: Option<PathBuf>) {
+        self.destination = destination;
+    }
 }
 
-fn save_all(root: &Path, path: &Path, jobs: Vec<Capture>) -> io::Result<Vec<SavedMedia>> {
+fn save_all(
+    root: &Path,
+    path: &Path,
+    destination: Option<PathBuf>,
+    jobs: Vec<Capture>,
+) -> io::Result<Vec<SavedMedia>> {
     let root = root.canonicalize()?;
     let source = path.canonicalize()?;
     if !source.starts_with(&root) || !source.is_file() {
@@ -143,7 +155,10 @@ fn save_all(root: &Path, path: &Path, jobs: Vec<Capture>) -> io::Result<Vec<Save
     let account = root
         .parent()
         .ok_or_else(|| io::Error::other("missing account directory"))?;
-    let dest = account.join("ttl-media");
+    let dest = destination.unwrap_or_else(|| account.join("ttl-media"));
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

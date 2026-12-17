@@ -3,7 +3,8 @@ mod config;
 mod diagnostics;
 
 pub use config::{
-    AppConfig, Appearance, ConfigError, Credentials, Privacy, ProxyConfig, Settings, SettingsPreset,
+    AppConfig, Appearance, ConfigError, Credentials, Messages, Privacy, ProxyConfig, Settings,
+    SettingsPreset,
 };
 pub use diagnostics::install_diagnostics;
 use std::{

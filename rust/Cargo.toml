@@ -9,6 +9,16 @@ rust-version = "1.88"
 publish = false
 
 [workspace.dependencies]
+exd-ui = { path = "crates/exd-ui" }
+iced = { version = "0.14", default-features = false, features = ["wgpu-bare", "advanced", "tokio", "advanced-shaping", "crisp", "svg", "x11", "wayland"] }
+iced_wgpu = { version = "0.14", default-features = false }
+wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+bytemuck = { version = "1", features = ["derive"] }
+qrcode = { version = "0.14", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
+fontdb = "0.23"
+ttf-parser = "0.25"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 aes = "0.8"
 ctr = "0.9"
 sha2 = "0.10"

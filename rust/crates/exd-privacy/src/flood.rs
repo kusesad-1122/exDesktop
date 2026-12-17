@@ -23,7 +23,7 @@ enum Candidate {
     Text(Vec<char>),
 }
 fn classify(message: &Message) -> Option<Candidate> {
-    if message.forwarded || message.reply_to.is_some() || message.has_reply_markup {
+    if message.forward_info.is_some() || message.reply_to.is_some() || message.has_reply_markup {
         return None;
     }
     match &message.content {

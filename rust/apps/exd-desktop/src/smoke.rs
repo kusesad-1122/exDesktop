@@ -261,7 +261,7 @@ fn fixture(account: i64) -> Message {
         sending_state: None,
         is_outgoing: false,
         can_be_saved: true,
-        forwarded: false,
+        forward_info: None,
         has_reply_markup: false,
         self_destruct_type: None,
         content: Content::Text {

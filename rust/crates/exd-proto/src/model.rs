@@ -141,6 +141,18 @@ pub struct Chat {
     pub id: i64,
     /// Display title.
     pub title: String,
+    /// Count of unread messages.
+    #[serde(default)]
+    pub unread_count: i32,
+    /// Unread mentions in the conversation.
+    #[serde(default, rename = "unread_mention_count")]
+    pub unread_mentions: i32,
+    /// Chat should be shown as a forum.
+    #[serde(default)]
+    pub view_as_topics: bool,
+    /// Inbox read boundary used to position the unread anchor.
+    #[serde(default)]
+    pub last_read_inbox_message_id: i64,
     /// Chat classification.
     #[serde(rename = "type")]
     pub kind: ChatType,
@@ -313,6 +325,27 @@ pub enum TextEntityType {
         /// Actual target of the link.
         url: String,
     },
+    /// Bold text.
+    #[serde(rename = "textEntityTypeBold")]
+    Bold,
+    /// Italic text.
+    #[serde(rename = "textEntityTypeItalic")]
+    Italic,
+    /// Inline code.
+    #[serde(rename = "textEntityTypeCode")]
+    Code,
+    /// Preformatted code with an optional language label.
+    #[serde(rename = "textEntityTypePreCode")]
+    PreCode {
+        /// Syntax language.
+        language: String,
+    },
+    /// Preformatted text.
+    #[serde(rename = "textEntityTypePre")]
+    Pre,
+    /// Text hidden until revealed.
+    #[serde(rename = "textEntityTypeSpoiler")]
+    Spoiler,
     /// Any other formatting or annotation.
     #[serde(other)]
     Other,
@@ -593,8 +626,7 @@ pub struct Message {
     #[serde(default)]
     pub can_be_saved: bool,
     /// Whether this message was forwarded.
-    #[serde(default, rename = "forward_info", deserialize_with = "present")]
-    pub forwarded: bool,
+    pub forward_info: Option<ForwardInfo>,
     /// Whether this message includes a reply markup.
     #[serde(default, rename = "reply_markup", deserialize_with = "present")]
     pub has_reply_markup: bool,
@@ -602,4 +634,63 @@ pub struct Message {
     pub self_destruct_type: Option<SelfDestruct>,
     /// Current content or caption.
     pub content: Content,
+}
+
+/// Original author of a forwarded message.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ForwardInfo {
+    /// Visible forwarding source.
+    pub origin: MessageOrigin,
+}
+
+/// Telegram forwarding source.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "@type")]
+pub enum MessageOrigin {
+    /// A user whose identifier can be shown.
+    #[serde(rename = "messageOriginUser")]
+    User {
+        /// Original user ID.
+        sender_user_id: i64,
+    },
+    /// Author who has hidden their account link.
+    #[serde(rename = "messageOriginHiddenUser")]
+    Hidden {
+        /// Displayed name.
+        sender_name: String,
+    },
+    /// Original group or profile chat.
+    #[serde(rename = "messageOriginChat")]
+    Chat {
+        /// Chat identifier.
+        sender_chat_id: i64,
+    },
+    /// Original broadcast channel.
+    #[serde(rename = "messageOriginChannel")]
+    Channel {
+        /// Channel identifier.
+        chat_id: i64,
+    },
+    /// Unrecognized source.
+    #[serde(other)]
+    Other,
+}
+
+/// The current account's public profile fields used by desktop.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct Profile {
+    /// Telegram user identifier.
+    pub id: i64,
+    /// Public first name.
+    pub first_name: String,
+    /// Public last name.
+    pub last_name: String,
+    /// Account phone number.
+    pub phone_number: String,
+}
+
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Profile { [redacted] }")
+    }
 }

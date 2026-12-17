@@ -7,3 +7,20 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+exd-core.workspace = true
+exd-privacy.workspace = true
+exd-proto.workspace = true
+exd-store.workspace = true
+iced.workspace = true
+iced_wgpu.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+qrcode.workspace = true
+pulldown-cmark.workspace = true
+fontdb.workspace = true
+ttf-parser.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+thiserror.workspace = true

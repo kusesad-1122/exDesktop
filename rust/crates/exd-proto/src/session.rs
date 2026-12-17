@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use crate::{
     AddedProxy, ApiCredentials, AuthState, Chat, ChatFolder, ChatPosition, ClientError,
-    CloseReport, Command, Content, File, ForumTopics, Message, TdClient, TdRouter, TelegramBackend,
-    check_error, command::parameters,
+    CloseReport, Command, Content, File, ForumTopics, Message, Profile, TdClient, TdRouter,
+    TelegramBackend, check_error, command::parameters,
 };
 
 /// A response to a typed command.
@@ -28,6 +28,17 @@ pub enum Reply {
     Version(String),
     /// Newly created proxy entry.
     Proxy(AddedProxy),
+    /// Current account profile.
+    Profile(Profile),
+    /// Result of a contact search.
+    Users(Vec<i64>),
+    /// Created group and the number of invitations TDLib could not complete.
+    CreatedGroup {
+        /// New Telegram chat.
+        chat_id: i64,
+        /// Invitations not accepted by TDLib.
+        failed_invitations: usize,
+    },
     /// Conversation.
     Chat(Chat),
     /// First page of chat identifiers.
@@ -102,6 +113,32 @@ pub enum Event {
         last_message: Option<Message>,
         /// Current positions.
         positions: Vec<ChatPosition>,
+    },
+    /// Inbox read boundary and count changed.
+    #[serde(rename = "updateChatReadInbox")]
+    ChatReadInbox {
+        /// Conversation identifier.
+        chat_id: i64,
+        /// Last read inbox message.
+        last_read_inbox_message_id: i64,
+        /// Remaining unread messages.
+        unread_count: i32,
+    },
+    /// Number of unread mentions changed.
+    #[serde(rename = "updateChatUnreadMentionCount")]
+    ChatUnreadMentions {
+        /// Conversation identifier.
+        chat_id: i64,
+        /// Remaining unread mentions.
+        unread_mention_count: i32,
+    },
+    /// Online member count of an open group chat.
+    #[serde(rename = "updateChatOnlineMemberCount")]
+    ChatOnlineMembers {
+        /// Conversation identifier.
+        chat_id: i64,
+        /// Online members reported by TDLib.
+        online_member_count: i32,
     },
     /// Custom folders were changed.
     #[serde(rename = "updateChatFolders")]
@@ -223,6 +260,14 @@ impl Reply {
             "ok" => Self::Ok,
             "optionValueString" => Self::Version(serde_json::from_value(value["value"].take())?),
             "addedProxy" => Self::Proxy(serde_json::from_value(value)?),
+            "user" => Self::Profile(serde_json::from_value(value)?),
+            "users" => Self::Users(serde_json::from_value(value["user_ids"].take())?),
+            "createdBasicGroupChat" => Self::CreatedGroup {
+                chat_id: serde_json::from_value(value["chat_id"].take())?,
+                failed_invitations: value["failed_to_add_members"]["failed_to_add_members"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+            },
             "chat" => Self::Chat(serde_json::from_value(value)?),
             "chats" => Self::Chats(serde_json::from_value(value["chat_ids"].take())?),
             "message" => Self::Message(serde_json::from_value(value)?),
@@ -247,12 +292,24 @@ impl Reply {
 /// Cloneable call handle. It can submit a command while the session's single
 /// consumer continues processing updates. It does not delay session shutdown.
 #[derive(Clone)]
-pub struct TdRequests(RequestSlot);
+pub struct TdRequests(RequestSlot, Option<PathBuf>);
 
 impl TdRequests {
     /// Issue a typed, cancellable call without taking the event receiver.
     pub async fn call(&self, command: Command, timeout: Duration) -> Result<Reply, ClientError> {
         Reply::decode(self.0.call(command.encode(), timeout).await?)
+    }
+    /// Initialize an account while its independent event consumer runs.
+    pub async fn initialize(
+        &self,
+        credentials: ApiCredentials,
+        timeout: Duration,
+    ) -> Result<(), ClientError> {
+        let dir = self.1.clone().ok_or(ClientError::InvalidRequest)?;
+        match Reply::decode(self.0.call(parameters(dir, credentials), timeout).await?)? {
+            Reply::Ok => Ok(()),
+            _ => Err(ClientError::InvalidResponse),
+        }
     }
 }
 
@@ -283,7 +340,7 @@ impl TdSession<TdClient> {
 
     /// Obtain a request handle that can be used alongside the update consumer.
     pub fn requests(&self) -> TdRequests {
-        TdRequests(self.backend.requests())
+        TdRequests(self.backend.requests(), self.dir.clone())
     }
 
     /// Native identifier after the first request.

@@ -39,6 +39,24 @@ impl ChatIndex {
                     chat.positions.clone_from(positions);
                 }
             }
+            Event::ChatReadInbox {
+                chat_id,
+                last_read_inbox_message_id,
+                unread_count,
+            } => {
+                if let Some(chat) = self.chats.get_mut(chat_id) {
+                    chat.unread_count = *unread_count;
+                    chat.last_read_inbox_message_id = *last_read_inbox_message_id;
+                }
+            }
+            Event::ChatUnreadMentions {
+                chat_id,
+                unread_mention_count,
+            } => {
+                if let Some(chat) = self.chats.get_mut(chat_id) {
+                    chat.unread_mentions = *unread_mention_count;
+                }
+            }
             Event::ChatFolders {
                 chat_folders,
                 main_chat_list_position,
@@ -48,6 +66,11 @@ impl ChatIndex {
             }
             _ => {}
         }
+    }
+
+    /// Look up a chat without sorting the index.
+    pub fn chat(&self, id: i64) -> Option<&Chat> {
+        self.chats.get(&id)
     }
 
     /// Chat list in TDLib sort order. The ID descending breaks ties in order.
@@ -70,6 +93,23 @@ impl ChatIndex {
     /// Folder metadata and the main list's position among the folders.
     pub fn folders(&self) -> (&[ChatFolder], i32) {
         (&self.folders, self.main_position)
+    }
+
+    /// Count loaded main-list chats with unread messages and sum their mentions.
+    pub fn unread_summary(&self) -> (usize, u64) {
+        self.chats
+            .values()
+            .filter(|chat| {
+                chat.positions
+                    .iter()
+                    .any(|p| p.list == ChatList::Main && p.order != 0)
+            })
+            .fold((0, 0), |(unread, mentions), chat| {
+                (
+                    unread + usize::from(chat.unread_count > 0),
+                    mentions + chat.unread_mentions.max(0) as u64,
+                )
+            })
     }
 }
 

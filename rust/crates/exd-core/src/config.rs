@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{self, Write},
     net::IpAddr,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -33,10 +33,20 @@ pub enum ConfigError {
 pub struct Privacy {
     /// Hide the phone number in the UI.
     pub hide_phone: bool,
+    /// Show native IDs on the profile and chat information surfaces.
+    pub show_ids: bool,
+    /// Enable the AyuGram ghost, deletion, edit and view-once policies.
+    pub ayu_features: bool,
+    /// Dim messages retained after deletion.
+    pub translucent_deleted: bool,
+    /// Apply presentation masking to account and chat metadata.
+    pub streamer_mode: bool,
     /// Retain deleted messages locally.
     pub keep_deleted: bool,
     /// Retain previous message versions.
     pub edit_history: bool,
+    /// Enable the selected ghost actions without discarding their settings.
+    pub ghost_enabled: bool,
     /// Suppress message reads.
     pub ghost_read: bool,
     /// Suppress story reads.
@@ -62,8 +72,13 @@ impl Default for Privacy {
     fn default() -> Self {
         Self {
             hide_phone: true,
+            show_ids: true,
+            ayu_features: true,
+            translucent_deleted: true,
+            streamer_mode: false,
             keep_deleted: false,
             edit_history: true,
+            ghost_enabled: true,
             ghost_read: false,
             ghost_stories: false,
             ghost_online: false,
@@ -78,18 +93,62 @@ impl Default for Privacy {
     }
 }
 
+impl Privacy {
+    /// Apply the AyuGram master switch without overwriting individual choices.
+    pub fn effective(mut self) -> Self {
+        if !self.ayu_features || !self.ghost_enabled {
+            self.ghost_read = false;
+            self.ghost_typing = false;
+            self.ghost_stories = false;
+            self.ghost_online = false;
+            self.ghost_offline = false;
+        }
+        if !self.ayu_features {
+            self.keep_deleted = false;
+            self.edit_history = false;
+            self.save_ttl = false;
+        }
+        self
+    }
+
+    /// Count the five configured ghost-mode actions.
+    pub fn ghost_count(&self) -> usize {
+        [
+            self.ghost_read,
+            self.ghost_typing,
+            self.ghost_stories,
+            self.ghost_online,
+            self.ghost_offline,
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+    }
+
+    /// Whether the current selection applies to outbound ghost actions.
+    pub fn ghost_active(&self) -> bool {
+        self.ayu_features && self.ghost_enabled && self.ghost_count() > 0
+    }
+}
+
 /// Visual options shared by the desktop views.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
     /// Material Design 3.
     pub md3: bool,
+    /// Use the dark semantic color palette.
+    pub dark: bool,
     /// Expressive styling.
     pub expressive: bool,
+    /// Show the original exDesktop dashboard for an empty chat selection.
+    pub home_screen: bool,
     /// Enable GPU glass panels.
     pub gpu_blur: bool,
     /// Animate scroll changes.
     pub smooth_scroll: bool,
+    /// Avatar corner radius in logical pixels.
+    pub avatar_radius: u8,
     /// Message corner radius in logical pixels.
     pub bubble_radius: u8,
 }
@@ -97,10 +156,32 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             md3: true,
+            dark: true,
             expressive: true,
+            home_screen: true,
             gpu_blur: false,
             smooth_scroll: true,
+            avatar_radius: 28,
             bubble_radius: 16,
+        }
+    }
+}
+
+/// Chat composer preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Messages {
+    /// Start replies with a quoted excerpt from the original message.
+    pub reply_with_quote: bool,
+    /// Display the draft's character count.
+    pub character_counter: bool,
+}
+
+impl Default for Messages {
+    fn default() -> Self {
+        Self {
+            reply_with_quote: true,
+            character_counter: false,
         }
     }
 }
@@ -152,6 +233,8 @@ pub struct Settings {
     pub privacy: Privacy,
     /// Theme and rendering.
     pub appearance: Appearance,
+    /// Chat composer preferences.
+    pub messages: Messages,
     /// Bounded image pool in MiB.
     pub media_cache_mib: u32,
     /// Network preferences.
@@ -162,6 +245,7 @@ impl Default for Settings {
         Self {
             privacy: Privacy::default(),
             appearance: Appearance::default(),
+            messages: Messages::default(),
             media_cache_mib: 64,
             proxy: ProxyConfig::default(),
         }
@@ -211,6 +295,8 @@ pub struct AppConfig {
     pub settings: Settings,
     /// Host-only fields.
     pub credentials: Credentials,
+    /// Optional host-local directory for saved media. Excluded from portable presets.
+    pub save_folder: Option<PathBuf>,
 }
 impl Default for AppConfig {
     fn default() -> Self {
@@ -218,6 +304,7 @@ impl Default for AppConfig {
             schema_version: version(),
             settings: Settings::default(),
             credentials: Credentials::default(),
+            save_folder: None,
         }
     }
 }
@@ -236,7 +323,7 @@ fn replace(dir: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {
 fn decode(bytes: &[u8]) -> Result<AppConfig, ConfigError> {
     let mut value: AppConfig = serde_json::from_slice(bytes)?;
     supported(value.schema_version)?;
-    value.settings.validate()?;
+    value.validate()?;
     value.schema_version = version();
     Ok(value)
 }
@@ -248,6 +335,17 @@ fn read(path: &Path) -> Result<Option<AppConfig>, ConfigError> {
     }
 }
 impl AppConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self
+            .save_folder
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(ConfigError::Invalid);
+        }
+        self.settings.validate()
+    }
+
     /// Recover from the previous valid generation. Only a fresh directory uses defaults.
     ///
     /// # Errors
@@ -268,7 +366,7 @@ impl AppConfig {
     /// Fails if the current generation is newer, validation fails or a file cannot be synced.
     pub fn save(&self, dir: &Path) -> Result<(), ConfigError> {
         supported(self.schema_version)?;
-        self.settings.validate()?;
+        self.validate()?;
         super::private_dir(dir)?;
         let bytes = serde_json::to_vec_pretty(self)?;
         let previous = match read(&dir.join("config.json")) {
