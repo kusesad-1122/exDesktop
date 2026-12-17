@@ -5,7 +5,7 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::time;
 
-use crate::{ClientError, TelegramBackend};
+use crate::{ClientError, CloseReport, TelegramBackend};
 
 /// Failures during the pre-authentication handshake.
 #[derive(Debug, Error)]
@@ -22,18 +22,28 @@ pub enum ProbeError {
     Version,
 }
 
+/// Version and actual shutdown receipt from a credential-free probe.
+#[derive(Debug)]
+pub struct ProbeReport {
+    /// Native library version confirmed by both update and response.
+    pub version: String,
+    /// Actual native shutdown receipt.
+    pub closed: CloseReport,
+}
+
 /// Request the library version, verify initial events and await full shutdown.
-/// Returns the version only after all three checks pass. No login is attempted.
-///
-/// # Errors
-/// Returns an error for missing startup events, inconsistent versions or failed shutdown.
-///
-/// # Panics
-/// Requires a Tokio runtime with timers enabled.
-pub async fn probe(mut client: impl TelegramBackend) -> Result<String, ProbeError> {
+pub async fn probe(client: impl TelegramBackend) -> Result<String, ProbeError> {
+    Ok(probe_report(client).await?.version)
+}
+
+/// Run the pre-authentication probe and preserve the native closure update.
+pub async fn probe_report(mut client: impl TelegramBackend) -> Result<ProbeReport, ProbeError> {
     let result = time::timeout(Duration::from_secs(10), startup(&mut client)).await;
-    client.close().await?;
-    result?
+    let closed = client.close().await?;
+    Ok(ProbeReport {
+        version: result??,
+        closed,
+    })
 }
 
 async fn startup(client: &mut impl TelegramBackend) -> Result<String, ProbeError> {

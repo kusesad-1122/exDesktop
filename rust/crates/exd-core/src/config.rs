@@ -53,6 +53,10 @@ pub struct Privacy {
     pub save_ttl: bool,
     /// Warn on sensitive paste.
     pub paste_guard: bool,
+    /// Fold runs of repeated messages in groups.
+    pub collapse_flood: bool,
+    /// Suppress lists of sponsored messages and proxy promotions.
+    pub block_ads: bool,
 }
 impl Default for Privacy {
     fn default() -> Self {
@@ -68,6 +72,8 @@ impl Default for Privacy {
             keyword_radar: false,
             save_ttl: false,
             paste_guard: true,
+            collapse_flood: false,
+            block_ads: true,
         }
     }
 }

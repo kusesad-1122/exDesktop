@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let bindings = bindgen::Builder::default()
         .header(header.to_string_lossy())
         .clang_arg(format!("-I{}", include.display()))
-        .allowlist_function("td_(create_client_id|send|receive)")
+        .allowlist_function("td_(create_client_id|send|receive|execute)")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .generate()?;
     bindings.write_to_file(PathBuf::from(env::var("OUT_DIR")?).join("tdjson.rs"))?;

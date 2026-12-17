@@ -63,15 +63,14 @@ impl Account {
             .await
     }
     /// Record a match once per keyword.
-    pub async fn record_hit(&self, chat: i64, hit: RadarHit) -> Result<()> {
+    pub async fn record_hit(&self, chat: i64, hit: RadarHit) -> Result<bool> {
         let a = self.id;
         self.store
             .run(move |db| {
-                db.execute(
+                Ok(db.execute(
                     "INSERT INTO radar_hits VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
                     (a, chat, hit.message_id, hit.keyword, hit.at),
-                )?;
-                Ok(())
+                )? != 0)
             })
             .await
     }
