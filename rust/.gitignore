@@ -14,3 +14,8 @@ tdata/
 *.db-*
 *.binlog
 *.log
+config.json
+config.bak
+crash-reports/
+*.der
+*.pem
