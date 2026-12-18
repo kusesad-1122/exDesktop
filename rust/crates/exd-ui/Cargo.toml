@@ -10,9 +10,11 @@ workspace = true
 
 [dependencies]
 exd-core.workspace = true
+exd-media.workspace = true
 exd-privacy.workspace = true
 exd-proto.workspace = true
 exd-store.workspace = true
+image.workspace = true
 iced.workspace = true
 iced_wgpu.workspace = true
 wgpu.workspace = true
@@ -24,3 +26,7 @@ ttf-parser.workspace = true
 chrono.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal.workspace = true
+foreign-types.workspace = true

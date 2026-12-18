@@ -1,6 +1,7 @@
 //! Native three-pane layout. The timeline and dialogs construct visible rows only.
 mod home;
 mod icons;
+mod media;
 mod navigation;
 mod settings;
 
@@ -21,7 +22,7 @@ use iced::{
 use crate::{
     Msg, View,
     gpu::Glass,
-    qr, rich,
+    media as media_layout, qr, rich,
     state::{DETAILS_WIDTH, HISTORY_TOP, Modal, State, message_width, row_height},
     theme::{Emphasis, MEDIUM, Palette},
 };
@@ -62,6 +63,9 @@ pub(crate) fn view(state: &State) -> View<'_> {
     }
     if let Some(modal) = &state.modal {
         shell = stack![shell, overlay(state, modal, p)].into();
+    }
+    if let Some(lightbox) = media::lightbox(state, p) {
+        shell = stack![shell, lightbox].into();
     }
     shell
 }
@@ -443,15 +447,29 @@ fn chat(state: &State, p: Palette) -> View<'_> {
         ]
         .spacing(4)
     });
-    let overlays = container(column![head, space::vertical(), bottom, tail])
+    let mut stacked = column![head];
+    if let Some(mini) = media::mini_player(state, p) {
+        stacked = stacked.push(container(mini).padding([4, 0]));
+    }
+    stacked = stacked.push(space::vertical());
+    if let Some(bottom) = bottom {
+        stacked = stacked.push(bottom);
+    }
+    stacked = stacked.push(tail);
+    let padded = container(stacked)
         .padding(Padding {
-            top: 7.,
+            top: 0.,
             bottom: 8.,
             left: 10.,
             right: 10.,
         })
         .height(Fill)
         .width(Fill);
+    let top_mask = container(Space::new())
+        .height(7.)
+        .width(Fill)
+        .style(move |_| p.solid(p.canvas, 0.));
+    let overlays = column![top_mask, padded].height(Fill).width(Fill);
     let timeline = timeline(state, p);
     stack![timeline, overlays].height(Fill).width(Fill).into()
 }
@@ -525,6 +543,16 @@ fn bubble<'a>(state: &'a State, item: &'a HistoryEntry, p: Palette) -> View<'a> 
         }
         HistoryEntry::Deleted(m) => (false, true, m.metadata.sender_id, None, None, ""),
     };
+    let media_source = match item {
+        HistoryEntry::Live { message, .. } => media_layout::source(message),
+        HistoryEntry::Deleted(_) => None,
+    };
+    let width = message_width(
+        item,
+        state.bubble_width(),
+        state.cfg.settings.appearance.sticker_size,
+    );
+    let height = row_height(item, width, state.cfg.settings.appearance.sticker_size);
     let author = if masked {
         "•••".into()
     } else if state.cfg.settings.privacy.show_ids {
@@ -564,35 +592,56 @@ fn bubble<'a>(state: &'a State, item: &'a HistoryEntry, p: Palette) -> View<'a> 
             .color(p.muted),
         );
     }
-    let message_body: View<'_> = if masked {
-        text("•••• ••••• •••").color(p.muted).size(14).into()
-    } else {
-        match item {
-            HistoryEntry::Live { message, .. } => message
+    if let Some(source) = &media_source {
+        let layout =
+            media_layout::layout(source, width, state.cfg.settings.appearance.sticker_size);
+        if masked {
+            content = content.push(media::masked(source, layout, p));
+        } else if let HistoryEntry::Live { message, .. } = item {
+            content = content.push(media::bubble(state, message, source, layout, p));
+            if let Some(caption) = message
                 .content
                 .formatted_text()
-                .filter(|text| !text.text.is_empty())
-                .map_or_else(
-                    || {
-                        text(message.content.media_kind().unwrap_or("消息"))
-                            .size(14)
-                            .into()
-                    },
-                    |t| rich::body(id, t, p, state.faces.mono, state.revealed.contains(&id)),
-                ),
-            HistoryEntry::Deleted(m) => text(&m.snapshot.body)
-                .size(14)
-                .color(if state.cfg.settings.privacy.translucent_deleted {
-                    p.muted
-                } else {
-                    p.ink
-                })
-                .into(),
+                .filter(|caption| !caption.text.trim().is_empty())
+            {
+                content = content.push(rich::body(
+                    id,
+                    caption,
+                    p,
+                    state.faces.mono,
+                    state.revealed.contains(&id),
+                ));
+            }
         }
-    };
-    let width = message_width(item, state.bubble_width());
-    let height = row_height(item, width);
-    content = content.push(container(message_body).width(Fill).height(Fill).clip(true));
+    } else {
+        let message_body: View<'_> = if masked {
+            text("•••• ••••• •••").color(p.muted).size(14).into()
+        } else {
+            match item {
+                HistoryEntry::Live { message, .. } => message
+                    .content
+                    .formatted_text()
+                    .filter(|text| !text.text.is_empty())
+                    .map_or_else(
+                        || {
+                            text(message.content.media_kind().unwrap_or("消息"))
+                                .size(14)
+                                .into()
+                        },
+                        |t| rich::body(id, t, p, state.faces.mono, state.revealed.contains(&id)),
+                    ),
+                HistoryEntry::Deleted(m) => text(&m.snapshot.body)
+                    .size(14)
+                    .color(if state.cfg.settings.privacy.translucent_deleted {
+                        p.muted
+                    } else {
+                        p.ink
+                    })
+                    .into(),
+            }
+        };
+        content = content.push(container(message_body).width(Fill).height(Fill).clip(true));
+    }
     let mut controls = row![space::horizontal()]
         .align_y(Alignment::Center)
         .spacing(4);
@@ -651,11 +700,38 @@ fn bubble<'a>(state: &'a State, item: &'a HistoryEntry, p: Palette) -> View<'a> 
     } else {
         p.incoming
     };
+    let sticker = media_source.is_some()
+        && !masked
+        && matches!(item, HistoryEntry::Live { message, .. } if media_layout::is_sticker(&message.content));
+    let padding = if sticker {
+        Padding {
+            top: 1.,
+            bottom: 1.,
+            left: 4.,
+            right: 4.,
+        }
+    } else {
+        Padding {
+            top: 8.,
+            bottom: 8.,
+            left: 12.,
+            right: 12.,
+        }
+    };
     let card = container(content)
-        .padding([8, 12])
+        .padding(padding)
         .height(height - 8.)
         .width(width)
-        .style(move |_| p.solid(surface, p.bubble))
+        .style(move |_| {
+            if sticker {
+                iced::widget::container::Style {
+                    text_color: Some(p.ink),
+                    ..Default::default()
+                }
+            } else {
+                p.solid(surface, p.bubble)
+            }
+        })
         .clip(true);
     let card: View<'_> = if !masked && !deleted {
         mouse_area(card)

@@ -116,7 +116,7 @@ impl advanced::text::Renderer for Renderer {
 
 impl primitive::Renderer for Renderer {
     fn draw_primitive(&mut self, bounds: Rectangle, primitive: impl primitive::Primitive) {
-        self.glass = true;
+        self.glass |= std::any::Any::type_id(&primitive) == std::any::TypeId::of::<super::Glass>();
         self.inner.draw_primitive(bounds, primitive);
     }
 }
@@ -317,6 +317,7 @@ impl graphics::Compositor for Compositor {
                 .inner
                 .present(Some(background), self.format, &target, viewport);
         }
+        super::media::complete_video_frame(&self.queue);
         on_pre_present();
         frame.present();
         METRICS.with_borrow_mut(|metrics| {

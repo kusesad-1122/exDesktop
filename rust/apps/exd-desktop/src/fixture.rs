@@ -11,6 +11,8 @@ use exd_store::{Account, AccountInfo, Store};
 use exd_ui::bridge::{Details, HistoryPage, Request, Update};
 use tokio::sync::mpsc;
 
+use crate::media::{ServiceCommand, Started};
+
 const CHAT: i64 = -410;
 const COUNT: i64 = 10_000;
 const TOO_OLD: i64 = 1_788_320_000;
@@ -231,6 +233,10 @@ pub(crate) async fn run(
                 }
             }
             Request::Read(..) | Request::Typing(..) | Request::CloseChat(..) => {}
+            Request::MediaSync(..)
+            | Request::MediaControl(..)
+            | Request::MediaSave(..)
+            | Request::DownloadMedia(..) => {}
             _ => {
                 out.send(Update::Status("本地夹具保持离线。".into()))
                     .await?
@@ -239,6 +245,155 @@ pub(crate) async fn run(
     }
     let _ = out.send(Update::Stopped).await;
     Ok(())
+}
+
+pub(crate) async fn run_media(
+    root: &Path,
+    config: AppConfig,
+    mut commands: mpsc::Receiver<Request>,
+    out: mpsc::Sender<Update>,
+) -> crate::Result {
+    let samples = crate::media_fixture::Samples::prepare()?;
+    let messages = samples.messages();
+    let store = Store::open(root.join("fixture-media.sqlite3")).await?;
+    let account = store
+        .account(
+            1,
+            "本地媒体".into(),
+            root.join("tdlib").display().to_string(),
+        )
+        .await?;
+    let mut privacy = PrivacyLayer::new(
+        config.settings.privacy.clone(),
+        account.clone(),
+        root.join("tdlib"),
+    );
+    privacy.ingest_history(&messages).await?;
+    let chat = Chat {
+        id: crate::media_fixture::CHAT,
+        title: "exDesktop · 媒体验证".into(),
+        view_as_topics: false,
+        unread_count: 0,
+        unread_mentions: 0,
+        last_read_inbox_message_id: i64::try_from(messages.len()).unwrap_or(0),
+        kind: ChatType::Supergroup { is_channel: false },
+        last_message: messages.last().cloned(),
+        positions: vec![ChatPosition {
+            list: ChatList::Main,
+            order: 200,
+            is_pinned: true,
+            source: None,
+        }],
+    };
+    let chats = Arc::new(vec![chat.clone()]);
+    let rows: Vec<HistoryEntry> = messages
+        .into_iter()
+        .map(|message| HistoryEntry::Live {
+            message: Box::new(message),
+            edit_history: false,
+        })
+        .collect();
+    out.send(Update::Accounts(
+        vec![AccountInfo {
+            id: 1,
+            label: "本地媒体".into(),
+        }],
+        1,
+    ))
+    .await?;
+    out.send(Update::Authorization(1, AuthState::Ready)).await?;
+    out.send(Update::Chats(1, chats.clone())).await?;
+    out.send(Update::Profile(
+        1,
+        Arc::new(Profile {
+            id: 410701,
+            first_name: "媒体".into(),
+            last_name: "验证".into(),
+            phone_number: "+1 202 555 0100".into(),
+        }),
+    ))
+    .await?;
+    let cache_bytes = usize::try_from(config.settings.media_cache_mib)
+        .unwrap_or(64)
+        .saturating_mul(1024 * 1024);
+    let Started {
+        handle,
+        mut downloads,
+        joined,
+    } = crate::media::start(root.to_owned(), cache_bytes, out.clone());
+    out.send(Update::History(Arc::new(HistoryPage {
+        account: 1,
+        chat: chat.id,
+        rows,
+        folds: Vec::new(),
+        append: false,
+        end_reached: true,
+    })))
+    .await?;
+    out.send(Update::Details(
+        1,
+        chat.id,
+        Arc::new(Details {
+            topics: Vec::new(),
+            hidden: Vec::new(),
+            radar: Vec::new(),
+        }),
+    ))
+    .await?;
+    out.send(Update::Status("本地媒体测试夹具已就绪".into()))
+        .await?;
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(Request::Shutdown) | None => break,
+                Some(Request::MediaSync(sync)) => {
+                    handle.command(ServiceCommand::Sync(sync)).await;
+                }
+                Some(Request::MediaControl(control)) => {
+                    handle.command(ServiceCommand::Control(control)).await;
+                }
+                Some(Request::MediaSave(save)) => {
+                    handle.command(ServiceCommand::Save(save)).await;
+                }
+                Some(Request::SaveConfig(cfg)) => {
+                    privacy.configure(cfg.settings.privacy.clone());
+                    let root = root.to_owned();
+                    tokio::task::spawn_blocking(move || cfg.save(&root)).await??;
+                    out.send(Update::Saved).await?;
+                }
+                Some(Request::Read(..)) | Some(Request::Typing(..)) | Some(Request::CloseChat(..)) => {}
+                Some(Request::DownloadMedia(..)) => {}
+                Some(Request::Open(_, chat_id)) if chat_id != chat.id => {
+                    let mut welcome = messages_welcome(chat_id);
+                    welcome.chat_id = chat_id;
+                    out.send(Update::History(Arc::new(HistoryPage {
+                        account: 1,
+                        chat: chat_id,
+                        rows: vec![HistoryEntry::Live {
+                            message: Box::new(welcome),
+                            edit_history: false,
+                        }],
+                        folds: Vec::new(),
+                        append: false,
+                        end_reached: true,
+                    })))
+                    .await?;
+                }
+                Some(_) => {}
+            },
+            Some((_account, _file_id)) = downloads.recv() => {}
+        }
+    }
+    handle.command(ServiceCommand::Shutdown).await;
+    let _ = joined.await;
+    let _ = out.send(Update::Stopped).await;
+    Ok(())
+}
+
+fn messages_welcome(chat_id: i64) -> exd_proto::Message {
+    let mut message = message(1);
+    message.chat_id = chat_id;
+    message
 }
 
 async fn page(account: &Account, out: &mpsc::Sender<Update>, chat: i64) -> crate::Result {
@@ -254,7 +409,7 @@ async fn page(account: &Account, out: &mpsc::Sender<Update>, chat: i64) -> crate
             } else {
                 rows.push(HistoryEntry::Live {
                     edit_history: edited && id == 9996,
-                    message: message(id),
+                    message: Box::new(message(id)),
                 });
             }
         }
@@ -263,7 +418,7 @@ async fn page(account: &Account, out: &mpsc::Sender<Update>, chat: i64) -> crate
         let mut welcome = message(1);
         welcome.chat_id = chat;
         rows.push(HistoryEntry::Live {
-            message: welcome,
+            message: Box::new(welcome),
             edit_history: false,
         });
     }

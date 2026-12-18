@@ -20,6 +20,7 @@ use tokio::{
 };
 
 use super::Preferences;
+use crate::media::MediaHandle;
 
 const CALL: Duration = Duration::from_secs(12);
 const HISTORY: u8 = 50;
@@ -77,6 +78,7 @@ pub(super) struct Actor {
     preferences: watch::Receiver<Preferences>,
     jobs: JoinSet<(Job, Result<Reply, ClientError>)>,
     contacts: Option<JoinHandle<()>>,
+    media: MediaHandle,
 }
 
 impl Actor {
@@ -87,6 +89,7 @@ impl Actor {
         out: mpsc::Sender<Update>,
         active: watch::Receiver<i64>,
         preferences: watch::Receiver<Preferences>,
+        media: MediaHandle,
     ) -> Self {
         let privacy = {
             let prefs = preferences.borrow();
@@ -110,6 +113,7 @@ impl Actor {
             preferences,
             jobs: JoinSet::new(),
             contacts: None,
+            media,
         }
     }
 
@@ -282,6 +286,9 @@ impl Actor {
         event: Event,
         proxy: Option<&exd_proto::MtprotoProxy>,
     ) {
+        if let Event::File { file } = &event {
+            self.media.file(self.id, file.clone());
+        }
         if let Event::Authorization {
             authorization_state,
         } = event
@@ -538,6 +545,11 @@ impl Actor {
                         ReadMode::Normal
                     },
                 },
+            ),
+            Request::DownloadMedia(_, file_id) => self.call(
+                native,
+                Job::Auto,
+                Command::DownloadFile(exd_proto::Download::whole(file_id)),
             ),
             Request::CheckPaste(_, serial, text) => {
                 self.publish(Update::Paste(

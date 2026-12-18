@@ -10,7 +10,7 @@ pub enum HistoryEntry {
     /// A current message. Local history can provide earlier versions.
     Live {
         /// Live TDLib message.
-        message: Message,
+        message: Box<Message>,
         /// At least one previous version is available.
         edit_history: bool,
     },
@@ -65,7 +65,7 @@ pub fn merge_history_with_deleted(
             message.id,
             HistoryEntry::Live {
                 edit_history: false,
-                message,
+                message: Box::new(message),
             },
         );
     }

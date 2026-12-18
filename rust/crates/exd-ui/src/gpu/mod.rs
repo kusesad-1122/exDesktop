@@ -1,10 +1,12 @@
 //! Required hardware renderer and the Dual Kawase blur passes.
 mod compositor;
 mod kawase;
+pub(crate) mod media;
 mod verify;
 
 pub(crate) use compositor::{Renderer, frame_info, take_metrics};
 pub(crate) use kawase::Glass;
+pub use media::check_frame as check_media_frame;
 pub use verify::check_gpu;
 
 use std::{

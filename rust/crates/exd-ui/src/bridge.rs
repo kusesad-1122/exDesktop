@@ -2,9 +2,327 @@
 use std::{path::PathBuf, sync::Arc};
 
 use exd_core::AppConfig;
+use exd_media::{ImageSource, NativeFrame, Voice};
 use exd_privacy::{Fold, HistoryEntry, PasteWarning, RadarRule};
-use exd_proto::{ApiCredentials, AuthState, Chat, ChatList, Event, ForumTopic, Profile, SendText};
+use exd_proto::{
+    ApiCredentials, AuthState, Chat, ChatList, Event, ForumTopic, Profile, SendText, StickerFormat,
+};
 use exd_store::{AccountInfo, RadarHit, Snapshot};
+
+/// A decoded representation requested for one media message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaRole {
+    /// Small preview shown while the full image decodes.
+    Thumb,
+    /// Chat-sized decoded image or bounded animation.
+    Full,
+    /// High-resolution image for the centered lightbox.
+    Original,
+    /// Sticker rendered at the configured sticker size.
+    Sticker,
+    /// First frame or low-resolution thumbnail of a video.
+    Poster,
+    /// Decoded Opus PCM and its waveform envelope.
+    Voice,
+}
+
+/// The media kind used to select a decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    /// A still or animated photo.
+    Photo,
+    /// A static or animated Telegram sticker.
+    Sticker(StickerFormat),
+    /// A GIF or other bounded animation.
+    Animation,
+    /// A regular video.
+    Video,
+    /// A square video note with a circular mask.
+    RoundVideo,
+    /// An OGG/Opus voice note.
+    Voice,
+}
+
+/// One account-local source rendition.
+#[derive(Debug, Clone, Default)]
+pub struct MediaFile {
+    /// Local path supplied by TDLib or the fixture.
+    pub local_path: Option<PathBuf>,
+    /// TDLib file identifier used for on-demand downloads.
+    pub file_id: Option<i32>,
+    /// Stable remote identity used for disk cache keys.
+    pub unique_id: Option<String>,
+    /// Expected encoded size in bytes.
+    pub size: i64,
+    /// Bytes already present.
+    pub downloaded: i64,
+    /// Whether TDLib may download this rendition.
+    pub downloadable: bool,
+}
+
+/// A media request for one visible message.
+#[derive(Debug, Clone)]
+pub struct MediaAsk {
+    /// Message containing this medium.
+    pub message_id: i64,
+    /// Decoder family.
+    pub kind: MediaKind,
+    /// Logical display width derived from native metadata.
+    pub width: u32,
+    /// Logical display height derived from native metadata.
+    pub height: u32,
+    /// Runtime in seconds for videos and voice notes.
+    pub duration: f64,
+    /// Original or primary encoded file.
+    pub primary: MediaFile,
+    /// Optional smaller still thumbnail.
+    pub thumb: Option<MediaFile>,
+    /// Decoded roles currently needed by the window.
+    pub roles: Vec<MediaRole>,
+    /// Configured sticker side in pixels.
+    pub sticker_size: u32,
+}
+
+/// A coherent snapshot of visible media and foreground state.
+#[derive(Debug, Clone)]
+pub struct MediaSync {
+    /// Active account.
+    pub account: i64,
+    /// Whether the window may decode and animate media.
+    pub foreground: bool,
+    /// Current RAM budget in bytes.
+    pub cache_bytes: usize,
+    /// User-configured save folder.
+    pub save_folder: Option<PathBuf>,
+    /// Visible messages in display order.
+    pub visible: Vec<MediaAsk>,
+}
+
+/// Transport controls for hardware-decoded video and native audio playback.
+#[derive(Debug, Clone)]
+pub enum MediaControl {
+    /// Start a video from a local path or obtain it through TDLib first.
+    PlayVideo {
+        /// Account owning the message.
+        account: i64,
+        /// Message ID used to correlate frames.
+        message_id: i64,
+        /// Local encoded file if already present.
+        path: Option<PathBuf>,
+        /// TDLib file used to request a download when needed.
+        file_id: Option<i32>,
+        /// Stable remote identity for the account disk cache.
+        unique_id: Option<String>,
+        /// Starting playhead in seconds.
+        start: f64,
+        /// Playback rate from 0.5 to 2.0.
+        rate: f32,
+        /// Audio volume from 0 to 1.
+        volume: f32,
+        /// Whether audio output is muted.
+        muted: bool,
+    },
+    /// Pause the active video decoder at its current frame.
+    PauseVideo,
+    /// Resume the active video decoder.
+    ResumeVideo,
+    /// Seek the active video.
+    SeekVideo {
+        /// Message owning the player.
+        message_id: i64,
+        /// Target playhead in seconds.
+        position: f64,
+    },
+    /// Change video playback speed.
+    VideoRate {
+        /// Message owning the player.
+        message_id: i64,
+        /// Playback rate.
+        rate: f32,
+    },
+    /// Mute or unmute video audio.
+    VideoMute {
+        /// Message owning the player.
+        message_id: i64,
+        /// Whether audio is muted.
+        muted: bool,
+    },
+    /// Change video audio volume.
+    VideoVolume {
+        /// Message owning the player.
+        message_id: i64,
+        /// Volume from 0 to 1.
+        volume: f32,
+    },
+    /// Stop decoding the active video and release its last frame.
+    StopVideo,
+    /// Play a decoded voice note through the native audio backend.
+    PlayVoice {
+        /// Account owning the message.
+        account: i64,
+        /// Message carrying the voice note.
+        message_id: i64,
+        /// Local OGG/Opus file if already available.
+        path: Option<PathBuf>,
+        /// TDLib file identifier for a pending download.
+        file_id: Option<i32>,
+        /// Stable remote identity for the account disk cache.
+        unique_id: Option<String>,
+        /// Starting playhead in seconds.
+        start: f64,
+        /// Playback rate from 1.0 to 2.0.
+        rate: f32,
+        /// Audio volume from 0 to 1.
+        volume: f32,
+    },
+    /// Pause the active voice note.
+    PauseVoice,
+    /// Resume the active voice note.
+    ResumeVoice,
+    /// Seek the active voice note.
+    SeekVoice {
+        /// Message owning the voice note.
+        message_id: i64,
+        /// Target playhead in seconds.
+        position: f64,
+    },
+    /// Change voice playback speed.
+    VoiceRate {
+        /// Message owning the voice note.
+        message_id: i64,
+        /// Playback rate.
+        rate: f32,
+    },
+    /// Stop and release the native audio player.
+    StopVoice,
+    /// Stop every active decode and playback task.
+    StopAll,
+}
+
+/// A request to copy one downloaded media file into a user directory.
+#[derive(Debug, Clone)]
+pub struct MediaSave {
+    /// Account owning the message.
+    pub account: i64,
+    /// Message whose file should be saved.
+    pub message_id: i64,
+    /// Known local source path.
+    pub source: Option<PathBuf>,
+    /// Preferred file name.
+    pub file_name: String,
+}
+
+/// A decoded immutable payload shared between the service and the window.
+#[derive(Clone)]
+pub enum MediaData {
+    /// One still image or a short bounded animation.
+    Image(Arc<ImageSource>),
+    /// A retained NV12 CoreVideo frame.
+    Frame(Arc<NativeFrame>),
+    /// Decoded Opus PCM and a waveform envelope.
+    Voice(Arc<Voice>),
+}
+
+impl MediaData {
+    /// Exact owned decoded bytes charged to the RAM cache.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Image(source) => source.bytes(),
+            Self::Frame(frame) => usize::try_from(frame.info.bytes).unwrap_or(usize::MAX),
+            Self::Voice(voice) => voice.bytes(),
+        }
+    }
+
+    /// Native decoded dimensions, if the payload has a raster size.
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Image(source) => {
+                let first = source.frame(0);
+                (first.width, first.height)
+            }
+            Self::Frame(frame) => (frame.info.width, frame.info.height),
+            Self::Voice(_) => (0, 0),
+        }
+    }
+}
+
+/// One asynchronously decoded media payload delivered to the window.
+#[derive(Clone)]
+pub struct MediaAsset {
+    /// Active account.
+    pub account: i64,
+    /// Message owning this payload.
+    pub message_id: i64,
+    /// Rendition or decoded role.
+    pub role: MediaRole,
+    /// Decoded immutable payload.
+    pub data: MediaData,
+    /// Native width after decoding.
+    pub width: u32,
+    /// Native height after decoding.
+    pub height: u32,
+    /// Bytes charged to the RAM cache.
+    pub bytes: usize,
+}
+
+/// Current cache and playback counters exported for diagnostics.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MediaStatsReport {
+    /// Resident decoded bytes currently held by the LRU.
+    pub bytes: usize,
+    /// Highest resident decoded bytes observed.
+    pub peak: usize,
+    /// Configured RAM budget in bytes.
+    pub limit: usize,
+    /// Number of entries evicted under byte pressure.
+    pub evictions: u64,
+    /// Account-local encoded bytes on disk.
+    pub disk_bytes: u64,
+    /// Active video decoders.
+    pub active_video: u8,
+    /// Whether a native voice player is alive.
+    pub active_audio: bool,
+    /// Whether media decoding is suspended for a background window.
+    pub background: bool,
+}
+
+/// Playback and transport state of one video.
+#[derive(Debug, Clone)]
+pub struct VideoState {
+    /// Account owning the video.
+    pub account: i64,
+    /// Message being played.
+    pub message_id: i64,
+    /// Decoder is running.
+    pub playing: bool,
+    /// Current playhead in seconds.
+    pub position: f64,
+    /// Media duration in seconds.
+    pub duration: f64,
+    /// Playback rate.
+    pub rate: f32,
+    /// Audio volume.
+    pub volume: f32,
+    /// Audio is muted.
+    pub muted: bool,
+}
+
+/// Playback and transport state of one voice note.
+#[derive(Debug, Clone)]
+pub struct AudioState {
+    /// Account owning the voice note.
+    pub account: i64,
+    /// Message being played.
+    pub message_id: i64,
+    /// Native player is producing audio.
+    pub playing: bool,
+    /// Current playhead in seconds.
+    pub position: f64,
+    /// Decoded duration in seconds.
+    pub duration: f64,
+    /// Playback rate.
+    pub rate: f32,
+}
 
 /// A user action sent to the background runtime.
 pub enum Request {
@@ -65,6 +383,14 @@ pub enum Request {
     SetRadar(i64, Vec<RadarRule>),
     /// Open an HTTP(S) URL after the user confirmed its warnings.
     OpenLink(String),
+    /// Replace the visible media set and foreground state.
+    MediaSync(MediaSync),
+    /// Control active video or voice playback.
+    MediaControl(MediaControl),
+    /// Copy one decoded source file to the configured save folder.
+    MediaSave(MediaSave),
+    /// Request a TDLib download for a file that is not local yet.
+    DownloadMedia(i64, i32),
     /// Stop proxy and close all sessions.
     Shutdown,
 }
@@ -154,6 +480,49 @@ pub enum Update {
     Status(String),
     /// A capture completed in the account directory.
     SavedMedia(PathBuf),
+    /// One decoded media payload became available.
+    MediaAsset(MediaAsset),
+    /// Download progress for a remote media file.
+    MediaProgress {
+        /// Account owning the file.
+        account: i64,
+        /// Message requiring the file.
+        message_id: i64,
+        /// Role being downloaded.
+        role: MediaRole,
+        /// Bytes received.
+        downloaded: i64,
+        /// Expected total bytes.
+        total: i64,
+        /// Download is complete.
+        done: bool,
+    },
+    /// One media rendition could not be decoded or exceeded the budget.
+    MediaError {
+        /// Account owning the message.
+        account: i64,
+        /// Message carrying the medium.
+        message_id: i64,
+        /// Rendition that failed.
+        role: MediaRole,
+        /// Short user-facing reason.
+        reason: String,
+    },
+    /// Current memory cache and playback counters.
+    MediaStats(MediaStatsReport),
+    /// A new hardware-decoded video frame.
+    VideoFrame {
+        /// Account owning the video.
+        account: i64,
+        /// Message being decoded.
+        message_id: i64,
+        /// Retained NV12 frame.
+        frame: Arc<NativeFrame>,
+    },
+    /// Video transport state changed.
+    VideoState(VideoState),
+    /// Voice transport state changed.
+    AudioState(AudioState),
     /// Shutdown completed.
     Stopped,
 }

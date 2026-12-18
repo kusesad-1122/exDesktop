@@ -450,6 +450,7 @@ fn appearance<'a>(s: &'a State, f: Filter<'_>) -> Vec<View<'a>> {
     let p = f.p;
     let avatar = f.includes("头像圆角 avatar corners");
     let bubble = f.includes("消息圆角 message corners bubble radius");
+    let sticker = f.includes("贴纸大小 sticker size");
     [
         f.group(
             "",
@@ -492,6 +493,19 @@ fn appearance<'a>(s: &'a State, f: Filter<'_>) -> Vec<View<'a>> {
             [
                 bubble.then(|| range(p, a.bubble_radius.min(24), 24, "方角", "圆角", Msg::Radius)),
                 bubble.then(|| message_preview(p, false, false)),
+            ],
+            "",
+        ),
+        f.group(
+            "贴纸大小",
+            [
+                sticker.then(|| sticker_range(p, a.sticker_size)),
+                sticker.then(|| {
+                    text("无底框贴纸的显示大小。")
+                        .size(12)
+                        .color(p.muted)
+                        .into()
+                }),
             ],
             "",
         ),
@@ -921,6 +935,46 @@ fn range<'a>(
                 text(from).size(12).color(p.muted),
                 space::horizontal(),
                 text(to).size(12).color(p.muted)
+            ],
+        ]
+        .spacing(7),
+    )
+    .width(Fill)
+    .padding([8, 12])
+    .into()
+}
+
+fn sticker_range<'a>(p: Palette, val: u16) -> View<'a> {
+    let value = val.clamp(80, 240) as u8;
+    container(
+        column![
+            row![
+                slider(80..=240, value, |value| Msg::StickerSize(u16::from(value)))
+                    .height(14)
+                    .style(move |_, _| slider::Style {
+                        rail: slider::Rail {
+                            backgrounds: (p.accent.into(), p.elevated.into()),
+                            width: 12.,
+                            border: Border::default().rounded(7.),
+                        },
+                        handle: slider::Handle {
+                            shape: slider::HandleShape::Rectangle {
+                                width: 4,
+                                border_radius: 2.0.into(),
+                            },
+                            background: p.accent.into(),
+                            border_width: 0.,
+                            border_color: Color::TRANSPARENT,
+                        },
+                    }),
+                label(value.to_string(), 13),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8),
+            row![
+                text("小").size(12).color(p.muted),
+                space::horizontal(),
+                text("大").size(12).color(p.muted),
             ],
         ]
         .spacing(7),

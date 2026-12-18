@@ -11,7 +11,12 @@ workspace = true
 [dependencies]
 exd-proto.workspace = true
 exd-core.workspace = true
+exd-media.workspace = true
 tokio.workspace = true
+image.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+dirs.workspace = true
 exd-store.workspace = true
 exd-privacy.workspace = true
 exd-tgws.workspace = true

@@ -149,6 +149,8 @@ pub struct Appearance {
     pub smooth_scroll: bool,
     /// Avatar corner radius in logical pixels.
     pub avatar_radius: u8,
+    /// Display side of chat stickers in logical pixels.
+    pub sticker_size: u16,
     /// Message corner radius in logical pixels.
     pub bubble_radius: u8,
 }
@@ -162,6 +164,7 @@ impl Default for Appearance {
             gpu_blur: false,
             smooth_scroll: true,
             avatar_radius: 28,
+            sticker_size: 160,
             bubble_radius: 16,
         }
     }

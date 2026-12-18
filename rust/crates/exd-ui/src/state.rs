@@ -1,11 +1,12 @@
 //! State transitions and bounded requests for the native client.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use exd_core::{AppConfig, SettingsPreset};
+use exd_media::{NativeFrame, release_memory, usage};
 use exd_privacy::{Fold, HistoryEntry, MatchMode, RadarRule, Scope, StreamerPolicy};
 use exd_proto::{
     ApiCredentials, AuthState, ChatIndex, ChatList, Event, Profile, ReplyTo, SendText,
@@ -21,8 +22,12 @@ use tokio::sync::mpsc;
 use crate::{
     Mode, Options, View,
     bench::{Bench, Step},
-    bridge::{Details, HistoryPage, Login, Request, Update},
+    bridge::{
+        AudioState, Details, HistoryPage, Login, MediaAsset, MediaControl, MediaRole, MediaSave,
+        MediaStatsReport, MediaSync, Request, Update, VideoState,
+    },
     fonts::Faces,
+    media as media_layout,
     rich::Link,
     theme::Palette,
     virtual_list::Heights,
@@ -196,6 +201,23 @@ pub(crate) enum Msg {
     PasteResult,
     MoreChats,
     Ime(bool),
+    StickerSize(u16),
+    OpenLightbox(i64),
+    CloseLightbox,
+    ToggleLightboxZoom,
+    ToggleVideo(i64),
+    VideoSeek(i64, f64),
+    VideoRate(i64),
+    VideoMute(i64),
+    VideoVolume(i64, f32),
+    ToggleVoice(i64),
+    AudioSeek(i64, f64),
+    AudioRate(i64),
+    AudioStop,
+    SaveMedia(i64),
+    ReleaseMemory,
+    MediaBenchFinish,
+    Screenshot(window::Screenshot),
 }
 
 pub(crate) enum Modal {
@@ -213,8 +235,54 @@ pub(crate) enum Modal {
     Forward(i64),
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct Lightbox {
+    pub message_id: i64,
+    pub zoomed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VideoUi {
+    pub account: i64,
+    pub message_id: i64,
+    pub playing: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub rate: f32,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AudioUi {
+    pub message_id: i64,
+    pub playing: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub rate: f32,
+}
+
+#[derive(Default)]
+struct MediaBench {
+    started: Option<Instant>,
+    phase: u8,
+    video_started: bool,
+    audio_started: bool,
+    bg_started: Option<Instant>,
+    rss_before_bg: u64,
+    cpu_before_bg: f64,
+    peak_before_bg: u64,
+    last_offset: f32,
+    last_tick: Option<Instant>,
+    settled_at: Option<Instant>,
+    settled_cpu: f64,
+    saw_video_frame: bool,
+    saw_voice_asset: bool,
+}
+
 pub(crate) struct State {
     pub mode: Mode,
+    pub scene: crate::FixtureScene,
     pub cfg: AppConfig,
     pub faces: Faces,
     pub accounts: Vec<AccountInfo>,
@@ -276,6 +344,25 @@ pub(crate) struct State {
     pub domain: String,
     pub pending_paste: Option<(u64, Arc<String>)>,
     pub input_warning: bool,
+    pub media_assets: HashMap<(i64, MediaRole), MediaAsset>,
+    pub media_errors: HashMap<(i64, MediaRole), String>,
+    pub media_progress: HashMap<(i64, MediaRole), (i64, i64)>,
+    pub video_frames: HashMap<i64, Arc<NativeFrame>>,
+    pub video: Option<VideoUi>,
+    pub audio: Option<AudioUi>,
+    pub lightbox: Option<Lightbox>,
+    pub media_stats: MediaStatsReport,
+    pub foreground: bool,
+    pub active_animations: Vec<i64>,
+    pub animation_ms: u32,
+    media_last: Option<Instant>,
+    media_sync_sig: Option<(i64, bool, u16, bool, i64, Vec<i64>)>,
+    media_bench: MediaBench,
+    media_scene_done: bool,
+    screenshot_path: Option<std::path::PathBuf>,
+    capture_mode: bool,
+    screenshot_started: Option<Instant>,
+    screenshot_requested: bool,
     send: mpsc::Sender<Request>,
     window: Option<window::Id>,
     closing: bool,
@@ -315,8 +402,10 @@ impl State {
             .save_folder
             .as_ref()
             .map_or_else(String::new, |path| path.display().to_string());
+        let capture_mode = options.screenshot.is_some();
         Self {
             mode: options.mode,
+            scene: options.scene,
             cfg: options.config,
             faces,
             send,
@@ -379,6 +468,25 @@ impl State {
             domain,
             pending_paste: None,
             input_warning: false,
+            media_assets: HashMap::new(),
+            media_errors: HashMap::new(),
+            media_progress: HashMap::new(),
+            video_frames: HashMap::new(),
+            video: None,
+            audio: None,
+            lightbox: None,
+            media_stats: MediaStatsReport::default(),
+            foreground: true,
+            active_animations: Vec::new(),
+            animation_ms: 0,
+            media_last: None,
+            media_sync_sig: None,
+            media_bench: MediaBench::default(),
+            media_scene_done: false,
+            screenshot_path: options.screenshot,
+            capture_mode,
+            screenshot_started: None,
+            screenshot_requested: false,
             window: None,
             closing: false,
             seq: 0,
@@ -459,6 +567,27 @@ impl State {
                 }))
                 .map(Msg::Tick),
             );
+        }
+        let media_tick = self.mode != Mode::Benchmark
+            && self.foreground
+            && ((self.mode == Mode::MediaBenchmark && self.media_bench.phase < 2)
+                || !self.active_animations.is_empty()
+                || self.video.as_ref().is_some_and(|video| video.playing)
+                || self.audio.as_ref().is_some_and(|audio| audio.playing));
+        if media_tick {
+            streams.push(
+                iced::time::every(Duration::from_millis(
+                    if self.mode == Mode::MediaBenchmark {
+                        16
+                    } else {
+                        33
+                    },
+                ))
+                .map(Msg::Tick),
+            );
+        }
+        if self.screenshot_path.is_some() && !self.screenshot_requested {
+            streams.push(iced::time::every(Duration::from_millis(100)).map(Msg::Tick));
         }
         if self.auth == AuthState::Ready && self.chat.is_none() {
             streams.push(iced::time::every(Duration::from_secs(15)).map(|_| Msg::Clock));
@@ -555,6 +684,7 @@ impl State {
             Msg::Scroll(y, viewport) => {
                 self.offset = y;
                 self.viewport = viewport;
+                self.sync_media();
                 if self.mode != Mode::Benchmark
                     && y <= 48.
                     && !self.history.is_empty()
@@ -743,7 +873,9 @@ impl State {
             Msg::FindNext => return self.find_next(),
             Msg::Escape => {
                 if !self.preedit {
-                    return self.update(if self.modal.is_some() {
+                    return self.update(if self.lightbox.is_some() {
+                        Msg::CloseLightbox
+                    } else if self.modal.is_some() {
                         Msg::Dismiss
                     } else if self.settings.is_some() {
                         Msg::CloseSettings
@@ -772,6 +904,13 @@ impl State {
             }
             Msg::AvatarRadius(radius) => {
                 self.cfg.settings.appearance.avatar_radius = radius;
+                self.save();
+            }
+            Msg::StickerSize(size) => {
+                self.cfg.settings.appearance.sticker_size = size.clamp(64, 320);
+                self.rebuild_rows();
+                self.media_sync_sig = None;
+                self.sync_media();
                 self.save();
             }
             Msg::Port(value) => {
@@ -839,6 +978,74 @@ impl State {
                     println!("fixture ime_preedit={active}");
                 }
                 self.preedit = active;
+            }
+            Msg::OpenLightbox(id) => self.open_lightbox(id),
+            Msg::CloseLightbox => {
+                self.lightbox = None;
+                self.media_sync_sig = None;
+                self.sync_media();
+            }
+            Msg::ToggleLightboxZoom => {
+                if let Some(lightbox) = &mut self.lightbox {
+                    lightbox.zoomed = !lightbox.zoomed;
+                }
+            }
+            Msg::ToggleVideo(id) => return self.toggle_video(id),
+            Msg::VideoSeek(id, position) => self.seek_video(id, position),
+            Msg::VideoRate(id) => self.cycle_video_rate(id),
+            Msg::VideoMute(id) => self.toggle_video_mute(id),
+            Msg::VideoVolume(id, volume) => self.set_video_volume(id, volume),
+            Msg::ToggleVoice(id) => self.toggle_voice(id),
+            Msg::AudioSeek(id, position) => self.seek_voice(id, position),
+            Msg::AudioRate(id) => self.cycle_voice_rate(id),
+            Msg::AudioStop => self.stop_voice(),
+            Msg::SaveMedia(id) => self.save_media(id),
+            Msg::ReleaseMemory => {
+                release_memory();
+                if self.mode == Mode::MediaBenchmark {
+                    let snapshot = usage();
+                    if self.media_bench.settled_at.is_none() {
+                        self.media_bench.settled_at = Some(Instant::now());
+                        self.media_bench.settled_cpu = snapshot.cpu_seconds;
+                    }
+                    println!(
+                        "media_bench release_memory rss_mib={:.2}",
+                        snapshot.rss as f64 / 1_048_576.
+                    );
+                }
+            }
+            Msg::MediaBenchFinish => return self.finish_media_bench(),
+            Msg::Screenshot(shot) => {
+                if let Some(path) = self.screenshot_path.take() {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let width = shot.size.width;
+                    let height = shot.size.height;
+                    match image::save_buffer_with_format(
+                        &path,
+                        &shot.rgba,
+                        width,
+                        height,
+                        image::ColorType::Rgba8,
+                        image::ImageFormat::Png,
+                    ) {
+                        Ok(()) => println!(
+                            "media_screenshot path={} width={} height={} bytes={}",
+                            path.display(),
+                            width,
+                            height,
+                            shot.rgba.len()
+                        ),
+                        Err(error) => eprintln!("media_screenshot failed: {error}"),
+                    }
+                }
+                return Task::perform(
+                    async {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    },
+                    |()| Msg::IdleExit,
+                );
             }
             Msg::Fold(id) => {
                 if !self.expanded.remove(&id) {
@@ -1113,6 +1320,74 @@ impl State {
                     )
                 };
             }
+            Update::MediaAsset(asset) if asset.account == self.active => {
+                if asset.role == MediaRole::Voice {
+                    self.media_bench.saw_voice_asset = true;
+                }
+                self.media_errors.remove(&(asset.message_id, asset.role));
+                self.media_assets
+                    .insert((asset.message_id, asset.role), asset);
+            }
+            Update::MediaError {
+                account,
+                message_id,
+                role,
+                reason,
+            } if account == self.active => {
+                self.media_errors.insert((message_id, role), reason);
+                if role == MediaRole::Voice
+                    && self
+                        .audio
+                        .as_ref()
+                        .is_some_and(|audio| audio.message_id == message_id)
+                {
+                    self.audio = None;
+                }
+                if role == MediaRole::Poster
+                    && let Some(video) = &mut self.video
+                    && video.message_id == message_id
+                {
+                    video.playing = false;
+                }
+            }
+            Update::MediaProgress {
+                account,
+                message_id,
+                role,
+                downloaded,
+                total,
+                done,
+            } if account == self.active => {
+                self.media_progress
+                    .insert((message_id, role), (downloaded, total));
+                if done {
+                    self.media_progress.remove(&(message_id, role));
+                }
+            }
+            Update::MediaStats(report) => self.media_stats = report,
+            Update::VideoFrame {
+                account,
+                message_id,
+                frame,
+            } if account == self.active => {
+                self.media_bench.saw_video_frame = true;
+                if self
+                    .video
+                    .as_ref()
+                    .is_some_and(|video| video.message_id == message_id)
+                {
+                    if let Some(video) = &mut self.video {
+                        video.position = frame.info.pts;
+                    }
+                    self.video_frames.insert(message_id, frame);
+                }
+            }
+            Update::VideoState(state) if state.account == self.active => {
+                self.apply_video_state(state);
+            }
+            Update::AudioState(state) if state.account == self.active => {
+                self.apply_audio_state(state);
+            }
             Update::Status(message) => {
                 self.status = message;
                 self.page_requested = false;
@@ -1149,6 +1424,16 @@ impl State {
                 self.dialog_height = (size.height - 52.).max(0.);
                 self.rebuild_rows();
                 self.offset = self.offset.min(self.limit());
+                self.media_sync_sig = None;
+                self.sync_media();
+            }
+            window::Event::Focused if self.mode != Mode::MediaBenchmark => {
+                self.set_foreground(true);
+            }
+            window::Event::Unfocused if self.mode != Mode::MediaBenchmark => {
+                if !self.capture_mode {
+                    self.set_foreground(false);
+                }
             }
             window::Event::CloseRequested => return self.stop(),
             _ => {}
@@ -1198,15 +1483,698 @@ impl State {
                 Step::Done => self.stop(),
             };
         }
+        let dt = self.media_last.map_or(0., |last| {
+            at.saturating_duration_since(last).as_secs_f32().min(0.2)
+        });
+        self.media_last = Some(at);
+        let mut task = Task::none();
+        if self.mode == Mode::MediaBenchmark && self.foreground && self.history.len() >= 200 {
+            task = self.media_bench_tick(at);
+        }
+        if self.screenshot_path.is_some()
+            && !self.screenshot_requested
+            && self.window.is_some()
+            && self.chat.is_some()
+        {
+            let started = *self.screenshot_started.get_or_insert(at);
+            let loaded = |id: i64, role: MediaRole| {
+                self.media_assets.contains_key(&(id, role))
+                    || self.media_errors.contains_key(&(id, role))
+            };
+            let ready = match self.scene {
+                crate::FixtureScene::MediaStreamer => true,
+                crate::FixtureScene::MediaLightbox => {
+                    self.lightbox.is_some()
+                        && loaded(237, MediaRole::Original)
+                        && loaded(238, MediaRole::Sticker)
+                        && loaded(239, MediaRole::Poster)
+                        && loaded(240, MediaRole::Voice)
+                }
+                _ => {
+                    loaded(237, MediaRole::Full)
+                        && loaded(238, MediaRole::Sticker)
+                        && loaded(239, MediaRole::Poster)
+                        && loaded(240, MediaRole::Voice)
+                }
+            };
+            if (ready && at.saturating_duration_since(started) >= Duration::from_millis(700))
+                || at.saturating_duration_since(started) >= Duration::from_secs(7)
+            {
+                self.screenshot_requested = true;
+                if let Some(id) = self.window {
+                    task = Task::batch([task, window::screenshot(id).map(Msg::Screenshot)]);
+                }
+            }
+        }
+        if self.foreground {
+            if !self.active_animations.is_empty() && dt > 0. {
+                self.animation_ms = (self.animation_ms + (dt * 1000.) as u32) % 60_000;
+            }
+            if let Some(video) = &mut self.video
+                && video.playing
+                && dt > 0.
+            {
+                video.position = (video.position + f64::from(dt) * f64::from(video.rate))
+                    .min(video.duration.max(0.1));
+            }
+            let mut finished_voice = false;
+            if let Some(audio) = &mut self.audio
+                && audio.playing
+                && dt > 0.
+            {
+                audio.position = (audio.position + f64::from(dt) * f64::from(audio.rate))
+                    .min(audio.duration.max(0.1));
+                finished_voice = audio.position >= audio.duration.max(0.1) - 0.01;
+            }
+            if finished_voice {
+                self.audio = None;
+                self.request(Request::MediaControl(MediaControl::StopVoice));
+            }
+        }
         if let Some(goal) = self.goal {
             self.offset += (goal - self.offset) * 0.28;
             if (goal - self.offset).abs() < 1. {
                 self.goal = None;
                 self.offset = goal;
             }
+            self.sync_media();
+            return Task::batch([task, scroll(HISTORY, self.offset)]);
+        }
+        task
+    }
+
+    fn media_bench_tick(&mut self, at: Instant) -> Task<Msg> {
+        if self.media_bench.started.is_none() {
+            self.media_bench.started = Some(at);
+            self.media_bench.last_tick = Some(at);
+            self.media_bench.last_offset = 0.;
+        }
+        let started = self.media_bench.started.unwrap_or(at);
+        if self.media_bench.phase == 0 {
+            if !self.media_bench.video_started
+                && let Some(id) = self.visible_round_video()
+            {
+                self.media_bench.video_started = true;
+                let _ = self.toggle_video(id);
+            }
+            if !self.media_bench.audio_started
+                && let Some(id) = self.visible_voice()
+            {
+                self.media_bench.audio_started = true;
+                self.toggle_voice(id);
+            }
+            let elapsed = at.saturating_duration_since(started);
+            let playback_ready = self.media_bench.saw_video_frame
+                && self.media_bench.saw_voice_asset
+                && elapsed >= Duration::from_millis(900);
+            if playback_ready || elapsed >= Duration::from_secs(5) {
+                self.media_bench.phase = 1;
+                self.media_bench.last_tick = Some(at);
+            }
+            return Task::none();
+        }
+        if self.media_bench.phase == 1 {
+            let dt = at
+                .saturating_duration_since(self.media_bench.last_tick.unwrap_or(at))
+                .as_secs_f32()
+                .min(0.1);
+            self.media_bench.last_tick = Some(at);
+            let total = self.heights.total();
+            let limit = self.limit();
+            let speed = (total / 16.0).clamp(1600., 3600.);
+            self.offset = (self.offset + speed * dt).min(limit);
+            self.media_bench.last_offset = self.offset;
+            self.sync_media();
+            if self.offset >= limit - 0.5 {
+                let snapshot = usage();
+                self.media_bench.phase = 2;
+                self.media_bench.rss_before_bg = snapshot.rss;
+                self.media_bench.cpu_before_bg = snapshot.cpu_seconds;
+                self.media_bench.peak_before_bg = snapshot.peak;
+                self.media_bench.bg_started = Some(at);
+                self.set_foreground(false);
+                let mut tasks = vec![
+                    Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_millis(650)).await;
+                        },
+                        |()| Msg::ReleaseMemory,
+                    ),
+                    Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        },
+                        |()| Msg::MediaBenchFinish,
+                    ),
+                    scroll(HISTORY, self.offset),
+                ];
+                if let Some(id) = self.window {
+                    tasks.push(window::minimize(id, true));
+                }
+                return Task::batch(tasks);
+            }
             return scroll(HISTORY, self.offset);
         }
         Task::none()
+    }
+
+    fn finish_media_bench(&mut self) -> Task<Msg> {
+        release_memory();
+        let current = usage();
+        let now = Instant::now();
+        let started = self
+            .media_bench
+            .settled_at
+            .or(self.media_bench.bg_started)
+            .unwrap_or(now);
+        let cpu_start = if self.media_bench.settled_at.is_some() {
+            self.media_bench.settled_cpu
+        } else {
+            self.media_bench.cpu_before_bg
+        };
+        let elapsed = now.saturating_duration_since(started).as_secs_f64();
+        let cpu_pct = if elapsed > 0. {
+            (current.cpu_seconds - cpu_start).max(0.) * 100. / elapsed
+        } else {
+            0.
+        };
+        let rss_before = self.media_bench.rss_before_bg;
+        let rss_after = current.rss;
+        let peak = current.peak.max(self.media_bench.peak_before_bg);
+        let drop = rss_before.saturating_sub(rss_after) as f64 / 1_048_576.;
+        let stats = self.media_stats;
+        println!(
+            "media_bench messages={} peak_rss_mib={:.2} rss_before_bg_mib={:.2} rss_after_bg_mib={:.2} rss_drop_mib={:.2} cache_peak_bytes={} cache_limit_bytes={} cache_bytes={} cache_evictions={} disk_bytes={} active_video={} active_audio={} video_frames={} voice_decoded={} background_cpu_pct={:.3}",
+            240,
+            peak as f64 / 1_048_576.,
+            rss_before as f64 / 1_048_576.,
+            rss_after as f64 / 1_048_576.,
+            drop,
+            stats.peak,
+            stats.limit,
+            stats.bytes,
+            stats.evictions,
+            stats.disk_bytes,
+            stats.active_video,
+            stats.active_audio,
+            self.media_bench.saw_video_frame,
+            self.media_bench.saw_voice_asset,
+            cpu_pct,
+        );
+        self.media_bench.phase = 3;
+        self.stop()
+    }
+
+    fn visible_ids(&self) -> Vec<i64> {
+        let virtual_offset = (self.offset - HISTORY_TOP).max(0.);
+        let visible = self.heights.window(virtual_offset, self.viewport, 80.);
+        visible
+            .indices
+            .filter_map(|index| {
+                self.row_indices
+                    .get(index)
+                    .and_then(|&row| self.history.get(row))
+                    .map(HistoryEntry::message_id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn on_screen_ids(&self) -> Vec<i64> {
+        let virtual_offset = (self.offset - HISTORY_TOP).max(0.);
+        let visible = self.heights.window(virtual_offset, self.viewport, 0.);
+        visible
+            .indices
+            .filter_map(|index| {
+                self.row_indices
+                    .get(index)
+                    .and_then(|&row| self.history.get(row))
+                    .map(HistoryEntry::message_id)
+            })
+            .collect()
+    }
+
+    fn visible_round_video(&self) -> Option<i64> {
+        self.visible_ids().into_iter().find(|&id| {
+            self.message(id).is_some_and(|message| {
+                media_layout::source(message)
+                    .is_some_and(|source| source.kind == crate::bridge::MediaKind::RoundVideo)
+            })
+        })
+    }
+
+    fn visible_voice(&self) -> Option<i64> {
+        self.visible_ids().into_iter().find(|&id| {
+            self.message(id).is_some_and(|message| {
+                media_layout::source(message)
+                    .is_some_and(|source| source.kind == crate::bridge::MediaKind::Voice)
+            })
+        })
+    }
+
+    pub(crate) fn message(&self, id: i64) -> Option<&exd_proto::Message> {
+        let &index = self.history_by_id.get(&id)?;
+        match self.history.get(index)? {
+            HistoryEntry::Live { message, .. } => Some(message.as_ref()),
+            HistoryEntry::Deleted(_) => None,
+        }
+    }
+
+    fn sync_media(&mut self) {
+        let ordered = self.visible_ids();
+        let lightbox_id = self
+            .lightbox
+            .as_ref()
+            .map_or(0, |lightbox| lightbox.message_id);
+        let mask = self.streamer().active;
+        let sticker_size = self.cfg.settings.appearance.sticker_size;
+        let signature = (
+            self.active,
+            self.foreground,
+            sticker_size,
+            mask,
+            lightbox_id,
+            ordered.clone(),
+        );
+        if self.media_sync_sig.as_ref() == Some(&signature) {
+            return;
+        }
+        self.media_sync_sig = Some(signature);
+        if !self.foreground {
+            self.media_assets.clear();
+            self.video_frames.clear();
+            self.media_errors.clear();
+            self.media_progress.clear();
+            self.active_animations.clear();
+            self.request(Request::MediaSync(MediaSync {
+                account: self.active,
+                foreground: false,
+                cache_bytes: self.media_cache_bytes(),
+                save_folder: self.cfg.save_folder.clone(),
+                visible: Vec::new(),
+            }));
+            return;
+        }
+        if mask {
+            self.media_assets.clear();
+            self.video_frames.clear();
+            self.media_errors.clear();
+            self.media_progress.clear();
+            self.active_animations.clear();
+            if self.video.is_some() || self.audio.is_some() {
+                self.video = None;
+                self.audio = None;
+                self.request(Request::MediaControl(MediaControl::StopAll));
+            }
+            self.request(Request::MediaSync(MediaSync {
+                account: self.active,
+                foreground: true,
+                cache_bytes: self.media_cache_bytes(),
+                save_folder: self.cfg.save_folder.clone(),
+                visible: Vec::new(),
+            }));
+            return;
+        }
+        let mut keep = ordered.clone();
+        if lightbox_id != 0 && !keep.contains(&lightbox_id) {
+            keep.push(lightbox_id);
+        }
+        let keep_set: HashSet<i64> = keep.iter().copied().collect();
+        let mut asks = Vec::new();
+        for &id in &keep {
+            if let Some(message) = self.message(id)
+                && let Some(ask) = media_layout::ask(message, sticker_size, lightbox_id == id)
+            {
+                asks.push(ask);
+            }
+        }
+        self.active_animations.clear();
+        for id in &ordered {
+            if let Some(message) = self.message(*id)
+                && media_layout::animation_candidate(&message.content)
+                && !self.active_animations.contains(id)
+            {
+                self.active_animations.push(*id);
+                if self.active_animations.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|video| !keep_set.contains(&video.message_id))
+        {
+            self.stop_video();
+        }
+        let audio_id = self
+            .audio
+            .as_ref()
+            .filter(|audio| audio.playing)
+            .map(|audio| audio.message_id);
+        self.media_assets.retain(|&(message_id, role), _| {
+            keep_set.contains(&message_id)
+                || audio_id == Some(message_id) && role == MediaRole::Voice
+        });
+        self.media_errors
+            .retain(|&(message_id, _), _| keep_set.contains(&message_id));
+        self.media_progress
+            .retain(|&(message_id, _), _| keep_set.contains(&message_id));
+        self.video_frames
+            .retain(|message_id, _| keep_set.contains(message_id));
+        self.request(Request::MediaSync(MediaSync {
+            account: self.active,
+            foreground: true,
+            cache_bytes: self.media_cache_bytes(),
+            save_folder: self.cfg.save_folder.clone(),
+            visible: asks,
+        }));
+    }
+
+    fn media_cache_bytes(&self) -> usize {
+        usize::try_from(self.cfg.settings.media_cache_mib)
+            .unwrap_or(64)
+            .saturating_mul(1024 * 1024)
+            .max(64 * 1024)
+    }
+
+    fn set_foreground(&mut self, foreground: bool) {
+        if self.foreground == foreground {
+            return;
+        }
+        self.foreground = foreground;
+        self.media_sync_sig = None;
+        if !foreground {
+            self.media_assets.clear();
+            self.video_frames.clear();
+            self.media_errors.clear();
+            self.media_progress.clear();
+            self.active_animations.clear();
+            self.animation_ms = 0;
+            self.media_last = None;
+            if self.video.take().is_some() {
+                self.request(Request::MediaControl(MediaControl::StopVideo));
+            }
+            if let Some(audio) = &mut self.audio {
+                audio.playing = false;
+            }
+            self.request(Request::MediaControl(MediaControl::PauseVoice));
+            self.sync_media();
+        } else {
+            self.media_last = Some(Instant::now());
+            self.sync_media();
+        }
+    }
+
+    fn open_lightbox(&mut self, id: i64) {
+        if self.streamer().active {
+            return;
+        }
+        let Some(message) = self.message(id) else {
+            return;
+        };
+        if media_layout::source(message).is_none() {
+            return;
+        }
+        self.lightbox = Some(Lightbox {
+            message_id: id,
+            zoomed: false,
+        });
+        self.media_sync_sig = None;
+        self.sync_media();
+    }
+
+    fn save_media(&mut self, id: i64) {
+        if self.streamer().active {
+            return;
+        }
+        let Some(message) = self.message(id) else {
+            return;
+        };
+        let Some(source) = media_layout::source(message) else {
+            return;
+        };
+        if source.primary.local_path.is_none() {
+            self.status = "媒体尚未下载完成".into();
+            return;
+        }
+        self.request(Request::MediaSave(MediaSave {
+            account: self.active,
+            message_id: id,
+            source: source.primary.local_path,
+            file_name: source.file_name,
+        }));
+    }
+
+    fn toggle_video(&mut self, id: i64) -> Task<Msg> {
+        if self.streamer().active {
+            return Task::none();
+        }
+        if let Some(video) = &mut self.video
+            && video.message_id == id
+        {
+            video.playing = !video.playing;
+            if video.playing {
+                if video.position >= video.duration - 0.03 {
+                    video.position = 0.;
+                    let rate = video.rate;
+                    let volume = video.volume;
+                    let muted = video.muted;
+                    let account = video.account;
+                    let Some(message) = self.message(id) else {
+                        return Task::none();
+                    };
+                    let Some(source) = media_layout::source(message) else {
+                        return Task::none();
+                    };
+                    self.video_frames.remove(&id);
+                    self.media_last = Some(Instant::now());
+                    self.request(Request::MediaControl(MediaControl::PlayVideo {
+                        account,
+                        message_id: id,
+                        path: source.primary.local_path,
+                        file_id: source.primary.file_id,
+                        unique_id: source.primary.unique_id,
+                        start: 0.,
+                        rate,
+                        volume,
+                        muted,
+                    }));
+                } else {
+                    self.request(Request::MediaControl(MediaControl::ResumeVideo));
+                }
+            } else {
+                self.request(Request::MediaControl(MediaControl::PauseVideo));
+            }
+            self.media_last = Some(Instant::now());
+            return Task::none();
+        }
+        if self.video.is_some() {
+            self.stop_video();
+        }
+        let Some(message) = self.message(id) else {
+            return Task::none();
+        };
+        let Some(source) = media_layout::source(message) else {
+            return Task::none();
+        };
+        let duration = source.duration.max(0.1);
+        self.video_frames.remove(&id);
+        self.video = Some(VideoUi {
+            account: self.active,
+            message_id: id,
+            playing: true,
+            position: 0.,
+            duration,
+            rate: 1.,
+            volume: 1.,
+            muted: false,
+        });
+        self.media_last = Some(Instant::now());
+        self.request(Request::MediaControl(MediaControl::PlayVideo {
+            account: self.active,
+            message_id: id,
+            path: source.primary.local_path,
+            file_id: source.primary.file_id,
+            unique_id: source.primary.unique_id,
+            start: 0.,
+            rate: 1.,
+            volume: 1.,
+            muted: false,
+        }));
+        Task::none()
+    }
+
+    fn seek_video(&mut self, id: i64, position: f64) {
+        if let Some(video) = &mut self.video
+            && video.message_id == id
+        {
+            video.position = position.clamp(0., video.duration.max(0.1));
+            let pos = video.position;
+            self.request(Request::MediaControl(MediaControl::SeekVideo {
+                message_id: id,
+                position: pos,
+            }));
+        }
+    }
+
+    fn cycle_video_rate(&mut self, id: i64) {
+        if let Some(video) = &mut self.video
+            && video.message_id == id
+        {
+            video.rate = match video.rate {
+                rate if rate < 0.75 => 1.0,
+                rate if rate < 1.25 => 1.5,
+                rate if rate < 1.75 => 2.0,
+                _ => 0.5,
+            };
+            let rate = video.rate;
+            self.request(Request::MediaControl(MediaControl::VideoRate {
+                message_id: id,
+                rate,
+            }));
+        }
+    }
+
+    fn toggle_video_mute(&mut self, id: i64) {
+        if let Some(video) = &mut self.video
+            && video.message_id == id
+        {
+            video.muted = !video.muted;
+            let muted = video.muted;
+            self.request(Request::MediaControl(MediaControl::VideoMute {
+                message_id: id,
+                muted,
+            }));
+        }
+    }
+
+    fn set_video_volume(&mut self, id: i64, volume: f32) {
+        if let Some(video) = &mut self.video
+            && video.message_id == id
+        {
+            video.volume = volume.clamp(0., 1.);
+            let volume = video.volume;
+            self.request(Request::MediaControl(MediaControl::VideoVolume {
+                message_id: id,
+                volume,
+            }));
+        }
+    }
+
+    fn stop_video(&mut self) {
+        if let Some(video) = self.video.take() {
+            self.video_frames.remove(&video.message_id);
+            self.request(Request::MediaControl(MediaControl::StopVideo));
+        }
+    }
+
+    fn toggle_voice(&mut self, id: i64) {
+        if self.streamer().active {
+            return;
+        }
+        if let Some(audio) = &mut self.audio
+            && audio.message_id == id
+        {
+            audio.playing = !audio.playing;
+            self.media_last = Some(Instant::now());
+            let control = if audio.playing {
+                MediaControl::ResumeVoice
+            } else {
+                MediaControl::PauseVoice
+            };
+            self.request(Request::MediaControl(control));
+            return;
+        }
+        let Some(message) = self.message(id) else {
+            return;
+        };
+        let Some(source) = media_layout::source(message) else {
+            return;
+        };
+        self.audio = Some(AudioUi {
+            message_id: id,
+            playing: true,
+            position: 0.,
+            duration: source.duration.max(0.1),
+            rate: 1.,
+        });
+        self.media_last = Some(Instant::now());
+        self.request(Request::MediaControl(MediaControl::PlayVoice {
+            account: self.active,
+            message_id: id,
+            path: source.primary.local_path,
+            file_id: source.primary.file_id,
+            unique_id: source.primary.unique_id,
+            start: 0.,
+            rate: 1.,
+            volume: 1.,
+        }));
+    }
+
+    fn seek_voice(&mut self, id: i64, position: f64) {
+        if let Some(audio) = &mut self.audio
+            && audio.message_id == id
+        {
+            audio.position = position.clamp(0., audio.duration.max(0.1));
+            let position = audio.position;
+            self.request(Request::MediaControl(MediaControl::SeekVoice {
+                message_id: id,
+                position,
+            }));
+        }
+    }
+
+    fn cycle_voice_rate(&mut self, id: i64) {
+        if let Some(audio) = &mut self.audio
+            && audio.message_id == id
+        {
+            audio.rate = match audio.rate {
+                rate if rate < 1.25 => 1.5,
+                rate if rate < 1.75 => 2.0,
+                _ => 1.0,
+            };
+            let rate = audio.rate;
+            self.request(Request::MediaControl(MediaControl::VoiceRate {
+                message_id: id,
+                rate,
+            }));
+        }
+    }
+
+    fn stop_voice(&mut self) {
+        if self.audio.take().is_some() {
+            self.request(Request::MediaControl(MediaControl::StopVoice));
+        }
+    }
+
+    fn apply_video_state(&mut self, state: VideoState) {
+        if state.message_id == 0 {
+            return;
+        }
+        if let Some(video) = &mut self.video
+            && video.message_id == state.message_id
+        {
+            video.playing = state.playing;
+            video.position = state.position;
+            video.duration = state.duration.max(0.1);
+            video.rate = state.rate;
+            video.volume = state.volume;
+            video.muted = state.muted;
+        }
+    }
+
+    fn apply_audio_state(&mut self, state: AudioState) {
+        if state.message_id == 0 {
+            return;
+        }
+        if let Some(audio) = &mut self.audio
+            && audio.message_id == state.message_id
+        {
+            audio.playing = state.playing;
+            audio.position = state.position;
+            audio.duration = state.duration.max(0.1);
+            audio.rate = state.rate;
+        }
     }
 
     fn editor_action(&mut self, action: text_editor::Action) {
@@ -1335,9 +2303,21 @@ impl State {
             self.quote.clear();
             self.status = "主播模式已开启".into();
             self.chat_search = None;
+            self.lightbox = None;
+            self.video = None;
+            self.audio = None;
+            self.media_assets.clear();
+            self.video_frames.clear();
+            self.active_animations.clear();
+            self.media_sync_sig = None;
+            self.request(Request::MediaControl(MediaControl::StopAll));
+            self.sync_media();
             if matches!(self.modal, Some(Modal::Link(_))) {
                 self.modal = None;
             }
+        } else {
+            self.media_sync_sig = None;
+            self.sync_media();
         }
     }
 
@@ -1363,6 +2343,16 @@ impl State {
     fn clear_history(&mut self) {
         self.pending_paste = None;
         self.input_warning = false;
+        if self.video.take().is_some() || self.audio.take().is_some() {
+            self.request(Request::MediaControl(MediaControl::StopAll));
+        }
+        self.lightbox = None;
+        self.media_assets.clear();
+        self.video_frames.clear();
+        self.media_errors.clear();
+        self.media_progress.clear();
+        self.active_animations.clear();
+        self.media_sync_sig = None;
         self.history.clear();
         self.folds.clear();
         self.expanded.clear();
@@ -1416,6 +2406,9 @@ impl State {
         } else {
             old_offset
         };
+        if self.mode == Mode::MediaBenchmark {
+            self.offset = 0.;
+        }
         if !page.append
             && self.mode == Mode::Live
             && let Some(row) = self.history.last()
@@ -1426,6 +2419,16 @@ impl State {
                 row.message_id(),
                 false,
             ));
+        }
+        if self.scene == crate::FixtureScene::MediaLightbox
+            && !self.media_scene_done
+            && self.message(237).is_some()
+        {
+            self.media_scene_done = true;
+            self.open_lightbox(237);
+        } else {
+            self.media_sync_sig = None;
+            self.sync_media();
         }
         scroll(HISTORY, self.offset)
     }
@@ -1512,10 +2515,12 @@ impl State {
             }
         }
         let width = self.bubble_width();
+        let sticker_size = self.cfg.settings.appearance.sticker_size;
         self.heights.rebuild(self.row_indices.iter().map(|&i| {
             let row = &self.history[i];
-            row_height(row, message_width(row, width))
+            row_height(row, message_width(row, width, sticker_size), sticker_size)
         }));
+        self.sync_media();
     }
 
     fn limit(&self) -> f32 {
@@ -1530,6 +2535,7 @@ impl State {
             Task::none()
         } else {
             self.offset = y;
+            self.sync_media();
             scroll(HISTORY, y)
         }
     }
@@ -1564,7 +2570,17 @@ pub(crate) fn row_text(row: &HistoryEntry) -> &str {
     }
 }
 
-pub(crate) fn message_width(row: &HistoryEntry, limit: f32) -> f32 {
+pub(crate) fn message_width(row: &HistoryEntry, limit: f32, sticker_size: u16) -> f32 {
+    if let HistoryEntry::Live { message, .. } = row
+        && let Some(source) = media_layout::source(message)
+    {
+        let layout = media_layout::layout(&source, limit, sticker_size);
+        return if media_layout::is_sticker(&message.content) {
+            (layout.width + 8.).min(limit)
+        } else {
+            (layout.width + 26.).min(limit).max(152.)
+        };
+    }
     let longest = row_text(row)
         .lines()
         .take(8)
@@ -1584,7 +2600,51 @@ fn glyph_width(c: char) -> f32 {
     if c.is_ascii() { 7.3 } else { 14. }
 }
 
-pub(crate) fn row_height(row: &HistoryEntry, width: f32) -> f32 {
+pub(crate) fn row_height(row: &HistoryEntry, width: f32, sticker_size: u16) -> f32 {
+    if let HistoryEntry::Live { message, .. } = row
+        && let Some(source) = media_layout::source(message)
+    {
+        let layout = media_layout::layout(&source, width, sticker_size);
+        let incoming = !message.is_outgoing;
+        let mut sum = 0.;
+        let mut count = 0usize;
+        if incoming {
+            sum += 16.;
+            count += 1;
+        }
+        if message.forward_info.is_some() {
+            sum += 15.;
+            count += 1;
+        }
+        if message.reply_to.is_some() {
+            sum += 15.;
+            count += 1;
+        }
+        sum += layout.height;
+        count += 1;
+        let caption = message
+            .content
+            .formatted_text()
+            .map_or("", |text| text.text.as_str());
+        let caption_h = media_layout::caption_height(caption, width);
+        if caption_h > 0. {
+            sum += caption_h;
+            count += 1;
+        }
+        sum += 16.;
+        count += 1;
+        let spacing = if count > 1 {
+            3. * (count - 1) as f32
+        } else {
+            0.
+        };
+        let padding = if media_layout::is_sticker(&message.content) {
+            2.
+        } else {
+            16.
+        };
+        return sum + spacing + padding + 8.;
+    }
     let body = row_text(row);
     let width = (width - 27.).max(32.);
     let lines = body
@@ -1620,6 +2680,10 @@ pub(crate) fn scroll(id: &'static str, y: f32) -> Task<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exd_proto::{
+        Content, File, LocalFile, Message, Photo, PhotoSize, RemoteFile, Sender, Sticker,
+        StickerFormat,
+    };
 
     fn composer() -> (State, mpsc::Receiver<Request>) {
         let (send, rx) = mpsc::channel(8);
@@ -1628,6 +2692,7 @@ mod tests {
             mode: Mode::Fixture,
             idle_exit: None,
             scene: crate::FixtureScene::default(),
+            screenshot: None,
         };
         let faces = Faces {
             sans: iced::Font::DEFAULT,
@@ -1700,5 +2765,217 @@ mod tests {
         assert!(state.modal.is_none());
         std::mem::drop(state.update(Msg::InspectLink(link)));
         assert!(state.modal.is_none());
+    }
+
+    fn sample_file(id: i32) -> File {
+        File {
+            id,
+            size: 128,
+            expected_size: 128,
+            local: LocalFile {
+                path: format!("/tmp/exd-sample-{id}.bin"),
+                can_be_downloaded: true,
+                is_downloading_active: false,
+                is_downloading_completed: true,
+                downloaded_size: 128,
+            },
+            remote: Some(RemoteFile {
+                unique_id: format!("sample-{id}"),
+            }),
+        }
+    }
+
+    fn sample_message(id: i64, content: Content) -> Message {
+        Message {
+            id,
+            chat_id: 63,
+            sender_id: Some(Sender::User { user_id: 7 }),
+            topic_id: None,
+            reply_to: None,
+            date: 1_788_000_000 + id,
+            edit_date: 0,
+            sending_state: None,
+            is_outgoing: false,
+            can_be_saved: true,
+            forward_info: None,
+            has_reply_markup: false,
+            self_destruct_type: None,
+            content,
+        }
+    }
+
+    fn sticker_message(id: i64) -> Message {
+        sample_message(
+            id,
+            Content::Sticker {
+                sticker: Box::new(Sticker {
+                    format: StickerFormat::Tgs,
+                    width: 192,
+                    height: 192,
+                    thumbnail: None,
+                    sticker: sample_file(200 + i32::try_from(id).unwrap_or(0)),
+                }),
+            },
+        )
+    }
+
+    fn photo_message(id: i64) -> Message {
+        sample_message(
+            id,
+            Content::Photo {
+                photo: Photo {
+                    sizes: vec![PhotoSize {
+                        photo: sample_file(101),
+                        width: 640,
+                        height: 360,
+                    }],
+                },
+                caption: exd_proto::FormattedText::default(),
+            },
+        )
+    }
+
+    fn media_state() -> (State, mpsc::Receiver<Request>) {
+        let (send, rx) = mpsc::channel(64);
+        let mut config = AppConfig::default();
+        config.settings.appearance.smooth_scroll = false;
+        let options = Options {
+            config,
+            mode: Mode::Fixture,
+            idle_exit: None,
+            scene: crate::FixtureScene::Media,
+            screenshot: None,
+        };
+        let faces = Faces {
+            sans: iced::Font::DEFAULT,
+            mono: iced::Font::MONOSPACE,
+        };
+        let mut state = State::new(options, send, faces);
+        state.auth = AuthState::Ready;
+        state.chat = Some(63);
+        state.viewport = 4000.;
+        let mut rows = vec![HistoryEntry::Live {
+            message: Box::new(photo_message(999)),
+            edit_history: false,
+        }];
+        rows.extend((1..=12).map(|id| HistoryEntry::Live {
+            message: Box::new(sticker_message(id)),
+            edit_history: false,
+        }));
+        state.history = rows;
+        state.rebuild_rows();
+        (state, rx)
+    }
+
+    fn has_background_sync(requests: &mut mpsc::Receiver<Request>) -> bool {
+        let mut saw = false;
+        while let Ok(request) = requests.try_recv() {
+            if let Request::MediaSync(sync) = request
+                && !sync.foreground
+            {
+                saw = true;
+            }
+        }
+        saw
+    }
+
+    #[test]
+    fn visible_animations_are_capped_and_background_clears_them() {
+        let (mut state, mut requests) = media_state();
+        assert_eq!(state.active_animations.len(), 8);
+        assert_eq!(state.active_animations, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        state.set_foreground(false);
+        assert!(!state.foreground);
+        assert!(state.active_animations.is_empty());
+        assert!(state.media_assets.is_empty());
+        assert!(has_background_sync(&mut requests));
+        state.set_foreground(true);
+        assert_eq!(state.active_animations.len(), 8);
+    }
+
+    #[test]
+    fn escape_closes_lightbox_and_streamer_mode_clears_media_state() {
+        let (mut state, _) = media_state();
+        std::mem::drop(state.update(Msg::OpenLightbox(999)));
+        assert!(state.lightbox.is_some());
+        std::mem::drop(state.update(Msg::Escape));
+        assert!(state.lightbox.is_none());
+        std::mem::drop(state.update(Msg::OpenLightbox(999)));
+        assert!(state.lightbox.is_some());
+        state.set_streamer(true);
+        assert!(state.lightbox.is_none());
+        assert!(state.active_animations.is_empty());
+    }
+
+    #[test]
+    fn sticker_size_changes_layout_and_is_persisted_in_config() {
+        let (mut state, _) = media_state();
+        let before = state.heights.offset(2) - state.heights.offset(1);
+        std::mem::drop(state.update(Msg::StickerSize(220)));
+        let after = state.heights.offset(2) - state.heights.offset(1);
+        assert!(after > before);
+        assert_eq!(state.cfg.settings.appearance.sticker_size, 220);
+    }
+
+    #[test]
+    fn transport_controls_emit_matching_backend_requests() {
+        let (mut state, mut requests) = media_state();
+        state.video = Some(VideoUi {
+            account: 1,
+            message_id: 77,
+            playing: true,
+            position: 0.,
+            duration: 3.,
+            rate: 1.,
+            volume: 1.,
+            muted: false,
+        });
+        state.audio = Some(AudioUi {
+            message_id: 88,
+            playing: true,
+            position: 0.,
+            duration: 3.,
+            rate: 1.,
+        });
+        std::mem::drop(state.update(Msg::VideoSeek(77, 1.5)));
+        std::mem::drop(state.update(Msg::VideoRate(77)));
+        std::mem::drop(state.update(Msg::VideoMute(77)));
+        std::mem::drop(state.update(Msg::AudioSeek(88, 1.2)));
+        std::mem::drop(state.update(Msg::AudioRate(88)));
+        std::mem::drop(state.update(Msg::SaveMedia(999)));
+        let mut kinds = HashSet::new();
+        while let Ok(request) = requests.try_recv() {
+            match request {
+                Request::MediaControl(MediaControl::SeekVideo { .. }) => {
+                    kinds.insert("seek-video");
+                }
+                Request::MediaControl(MediaControl::VideoRate { .. }) => {
+                    kinds.insert("video-rate");
+                }
+                Request::MediaControl(MediaControl::VideoMute { .. }) => {
+                    kinds.insert("video-mute");
+                }
+                Request::MediaControl(MediaControl::SeekVoice { .. }) => {
+                    kinds.insert("seek-voice");
+                }
+                Request::MediaControl(MediaControl::VoiceRate { .. }) => {
+                    kinds.insert("voice-rate");
+                }
+                Request::MediaSave(_) => {
+                    kinds.insert("save");
+                }
+                _ => {}
+            }
+        }
+        for expected in [
+            "seek-video",
+            "video-rate",
+            "video-mute",
+            "seek-voice",
+            "voice-rate",
+            "save",
+        ] {
+            assert!(kinds.contains(expected), "missing {expected}");
+        }
     }
 }

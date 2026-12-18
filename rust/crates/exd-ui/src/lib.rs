@@ -4,6 +4,7 @@ pub mod gpu;
 
 mod bench;
 mod fonts;
+mod media;
 mod qr;
 mod rich;
 mod state;
@@ -12,7 +13,7 @@ mod view;
 mod virtual_list;
 mod wheel;
 
-use std::{sync::Mutex, time::Duration};
+use std::{path::PathBuf, sync::Mutex, time::Duration};
 
 use exd_core::AppConfig;
 use iced::{Element, Size, Task, Theme, window};
@@ -32,6 +33,8 @@ pub enum Mode {
     Fixture,
     /// Programmatically scroll the fixture using the real window compositor.
     Benchmark,
+    /// Browse the media fixture, then measure background memory and CPU.
+    MediaBenchmark,
 }
 
 /// Initial surface for a local fixture capture.
@@ -48,6 +51,22 @@ pub enum FixtureScene {
     Appearance,
     /// Present the privacy controls over the dashboard.
     Privacy,
+    /// Open the mixed local media chat.
+    Media,
+    /// Open the media chat with a high-resolution photo lightbox.
+    MediaLightbox,
+    /// Open the media chat with streamer-mode masking enabled.
+    MediaStreamer,
+}
+
+impl FixtureScene {
+    /// Whether this scene uses the mixed media fixture actor.
+    pub fn is_media(self) -> bool {
+        matches!(
+            self,
+            Self::Media | Self::MediaLightbox | Self::MediaStreamer
+        )
+    }
 }
 
 /// Immutable launch options.
@@ -60,6 +79,8 @@ pub struct Options {
     pub idle_exit: Option<Duration>,
     /// Optional initial surface in the fixture window.
     pub scene: FixtureScene,
+    /// Optional path for a diagnostic screenshot of the real window framebuffer.
+    pub screenshot: Option<PathBuf>,
 }
 
 /// Run the native window on the calling thread.
@@ -96,6 +117,7 @@ pub fn run(
         Mode::Live => "exDesktop",
         Mode::Fixture => "exDesktop · 本地测试数据",
         Mode::Benchmark => "exDesktop · Metal 滚动验证",
+        Mode::MediaBenchmark => "exDesktop · 媒体压测",
     })
     .executor::<UiExecutor>()
     .default_font(faces.sans)

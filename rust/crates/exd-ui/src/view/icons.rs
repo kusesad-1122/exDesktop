@@ -59,6 +59,16 @@ icon!(BOOKMARK, "M6 3h12v18l-6-4-6 4z");
 icon!(ARCHIVE, "M4 8v12h16V8 M3 4h18v4H3z M9 12h6");
 icon!(INFO, "M3 5h18v14H3z M15 5v14 M18 9h1 M18 13h1");
 icon!(DOWNLOAD, "M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4");
+icon!(SAVE, "M5 3h11l3 3v15H5z M8 3v6h8V3 M8 21v-7h8v7");
+icon!(PLAY, "M8 5l11 7-11 7z");
+icon!(PAUSE, "M8 5v14 M16 5v14");
+icon!(
+    VOLUME,
+    "M4 9h4l5-4v14l-5-4H4z M16 8a5 5 0 0 1 0 8 M19 5a9 9 0 0 1 0 14"
+);
+icon!(MUTE, "M4 9h4l5-4v14l-5-4H4z M17 9l4 6 M21 9l-4 6");
+icon!(EXPAND, "M4 9V4h5 M20 9V4h-5 M4 15v5h5 M20 15v5h-5");
+icon!(FIT, "M9 4H4v5 M15 4h5v5 M9 20H4v-5 M15 20h5v-5");
 icon!(SEND, "M3 11 21 4l-5 17-4-7-9-3z M12 14l9-10");
 icon!(
     GHOST,

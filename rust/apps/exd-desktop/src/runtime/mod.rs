@@ -16,6 +16,7 @@ use tokio::{
 };
 
 use crate::Result;
+use crate::media::{MediaHandle, ServiceCommand};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Preferences {
@@ -93,6 +94,7 @@ struct Runtime {
     active: watch::Sender<i64>,
     preferences: watch::Sender<Preferences>,
     proxy: Option<LocalProxy>,
+    media: MediaHandle,
 }
 
 pub(crate) async fn run(
@@ -113,6 +115,14 @@ pub(crate) async fn run(
         proxy: None,
         save_folder: config.save_folder.clone(),
     });
+    let cache_bytes = usize::try_from(config.settings.media_cache_mib)
+        .unwrap_or(64)
+        .saturating_mul(1024 * 1024);
+    let crate::media::Started {
+        handle: media,
+        mut downloads,
+        joined: media_joined,
+    } = crate::media::start(root.clone(), cache_bytes, out.clone());
     let mut app = Runtime {
         root,
         store,
@@ -122,47 +132,70 @@ pub(crate) async fn run(
         active,
         preferences,
         proxy: None,
+        media: media.clone(),
     };
     app.select(initial).await?;
     if app.config.settings.proxy.enabled {
         let cfg = app.config.clone();
         app.configure(cfg, true).await;
     }
-    while let Some(request) = requests.recv().await {
-        match request {
-            Request::Shutdown => break,
-            Request::OpenLink(link) => {
-                let launched = tokio::task::spawn_blocking(move || launch_link(&link))
-                    .await
-                    .unwrap_or(false);
-                if !launched {
-                    app.status("无法打开该链接").await;
-                }
-            }
-            Request::SelectAccount(id) => {
-                if app.select(id).await.is_err() {
-                    app.status("无法打开该账号的数据目录").await;
-                }
-            }
-            Request::SaveConfig(cfg) => app.configure(*cfg, false).await,
-            request => {
-                let Some(id) = account_id(&request) else {
-                    continue;
-                };
-                let creates_chat = matches!(
-                    request,
-                    Request::CreateGroup(..) | Request::CreateChannel(..)
-                );
-                let closed = app
-                    .accounts
-                    .get(&id)
-                    .is_none_or(|slot| slot.inbox.try_send(request).is_err());
-                if closed {
-                    if creates_chat {
-                        let _ = app.out.send(Update::CreateFailed(id)).await;
-                    } else {
-                        app.status("会话队列繁忙，请重试").await;
+    loop {
+        tokio::select! {
+            request = requests.recv() => {
+                let Some(request) = request else { break };
+                match request {
+                    Request::Shutdown => break,
+                    Request::OpenLink(link) => {
+                        let launched = tokio::task::spawn_blocking(move || launch_link(&link))
+                            .await
+                            .unwrap_or(false);
+                        if !launched {
+                            app.status("无法打开该链接").await;
+                        }
                     }
+                    Request::SelectAccount(id) => {
+                        if app.select(id).await.is_err() {
+                            app.status("无法打开该账号的数据目录").await;
+                        }
+                    }
+                    Request::SaveConfig(cfg) => app.configure(*cfg, false).await,
+                    Request::MediaSync(sync) => {
+                        media.command(ServiceCommand::Sync(sync)).await;
+                    }
+                    Request::MediaControl(control) => {
+                        media.command(ServiceCommand::Control(control)).await;
+                    }
+                    Request::MediaSave(save) => {
+                        media.command(ServiceCommand::Save(save)).await;
+                    }
+                    Request::DownloadMedia(..) => {}
+                    request => {
+                        let Some(id) = account_id(&request) else {
+                            continue;
+                        };
+                        let creates_chat = matches!(
+                            request,
+                            Request::CreateGroup(..) | Request::CreateChannel(..)
+                        );
+                        let closed = app
+                            .accounts
+                            .get(&id)
+                            .is_none_or(|slot| slot.inbox.try_send(request).is_err());
+                        if closed {
+                            if creates_chat {
+                                let _ = app.out.send(Update::CreateFailed(id)).await;
+                            } else {
+                                app.status("会话队列繁忙，请重试").await;
+                            }
+                        }
+                    }
+                }
+            }
+            download = downloads.recv() => {
+                if let Some((account, file_id)) = download
+                    && let Some(slot) = app.accounts.get(&account)
+                {
+                    let _ = slot.inbox.try_send(Request::DownloadMedia(account, file_id));
                 }
             }
         }
@@ -181,6 +214,8 @@ pub(crate) async fn run(
     if let Some(proxy) = app.proxy {
         proxy.close().await?;
     }
+    app.media.command(ServiceCommand::Shutdown).await;
+    let _ = media_joined.await;
     let _ = app.out.send(Update::Stopped).await;
     Ok(())
 }
@@ -226,6 +261,7 @@ impl Runtime {
             self.out.clone(),
             self.active.subscribe(),
             self.preferences.subscribe(),
+            self.media.clone(),
         );
         let joined = tokio::spawn(async move {
             actor.run(session, rx, shutdown).await;
@@ -319,6 +355,7 @@ fn account_id(req: &Request) -> Option<i64> {
         | Request::PurgeAll(id)
         | Request::SetTopicHidden(id, ..)
         | Request::SetRadar(id, _)
+        | Request::DownloadMedia(id, _)
         | Request::Forward { account: id, .. } => Some(id),
         _ => None,
     }
