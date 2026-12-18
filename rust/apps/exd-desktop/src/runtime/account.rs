@@ -80,9 +80,15 @@ pub(super) struct Actor {
     jobs: JoinSet<(Job, Result<Reply, ClientError>)>,
     contacts: Option<JoinHandle<()>>,
     media: MediaHandle,
+    keys_tx: mpsc::Sender<ApiCredentials>,
+    pending_keys: Option<ApiCredentials>,
+    prefer_phone: bool,
+    qr_requested: bool,
+    resetting_auth: bool,
 }
 
 impl Actor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         id: i64,
         store: Account,
@@ -91,6 +97,8 @@ impl Actor {
         active: watch::Receiver<i64>,
         preferences: watch::Receiver<Preferences>,
         media: MediaHandle,
+        keys_tx: mpsc::Sender<ApiCredentials>,
+        prefer_phone: bool,
     ) -> Self {
         let privacy = {
             let prefs = preferences.borrow();
@@ -115,6 +123,11 @@ impl Actor {
             jobs: JoinSet::new(),
             contacts: None,
             media,
+            keys_tx,
+            pending_keys: None,
+            prefer_phone,
+            qr_requested: false,
+            resetting_auth: false,
         }
     }
 
@@ -167,8 +180,10 @@ impl Actor {
                 update=events.recv()=>{
                     if let Some(event)=update {self.event(&requests,event,current_proxy.as_ref()).await;}
                     else {
-                        self.publish(Update::Authorization(self.id, AuthState::Closed)).await;
-                        self.publish(Update::Status("原生会话已关闭，可重新连接。".into())).await;
+                        if !self.resetting_auth {
+                            self.publish(Update::Authorization(self.id, AuthState::Closed)).await;
+                            self.publish(Update::Status("原生会话已关闭，可重新连接。".into())).await;
+                        }
                         break;
                     }
                 },
@@ -181,6 +196,12 @@ impl Actor {
                     let prefs=self.preferences.borrow_and_update().clone();
                     self.privacy.set_media_folder(prefs.media_folder(self.id));
                     self.privacy.configure(prefs.privacy);
+                    if matches!(self.auth, AuthState::WaitTdlibParameters)
+                        && matches!(self.bring, Bringing::WaitingForKeys)
+                        && let Some(keys)=prefs.credentials
+                    {
+                        self.initialize(&requests,keys);
+                    }
                     if prefs.proxy!=current_proxy {
                         current_proxy=prefs.proxy;
                         if !matches!(self.auth, AuthState::WaitTdlibParameters | AuthState::Closing | AuthState::Closed) {
@@ -264,6 +285,7 @@ impl Actor {
     }
 
     fn initialize(&mut self, requests: &TdRequests, keys: ApiCredentials) {
+        self.pending_keys = Some(keys.clone());
         self.bring = Bringing::Parameters;
         let requests = requests.clone();
         self.jobs.spawn(async move {
@@ -299,7 +321,8 @@ impl Actor {
                 .await;
             match self.auth {
                 AuthState::WaitTdlibParameters if matches!(self.bring, Bringing::Idle) => {
-                    if let Some(keys) = env_credentials() {
+                    let keys = self.preferences.borrow().credentials.clone();
+                    if let Some(keys) = keys {
                         self.initialize(requests, keys);
                     } else {
                         self.bring = Bringing::WaitingForKeys;
@@ -308,6 +331,10 @@ impl Actor {
                 }
                 AuthState::WaitPhoneNumber => {
                     self.proxy(requests, proxy);
+                    if !self.prefer_phone && !self.qr_requested {
+                        self.qr_requested = true;
+                        self.call(requests, Job::Auth, Command::RequestQrCode);
+                    }
                 }
                 _ => {}
             }
@@ -514,18 +541,30 @@ impl Actor {
             {
                 self.initialize(native, keys)
             }
-            Request::Authorize(_, login) => self.call(
-                native,
-                Job::Auth,
-                match login {
-                    Login::Phone(number) => Command::SetPhoneNumber(number),
-                    Login::Qr => Command::RequestQrCode,
-                    Login::Code(code) => Command::CheckCode(code),
-                    Login::Email(email) => Command::SetEmailAddress(email),
-                    Login::EmailCode(code) => Command::CheckEmailCode(code),
-                    Login::Password(password) => Command::CheckPassword(password),
-                },
-            ),
+            Request::UsePhoneLogin(_)
+                if matches!(self.auth, AuthState::WaitOtherDeviceConfirmation { .. }) =>
+            {
+                self.resetting_auth = true;
+                self.call(native, Job::Quiet, Command::LogOut);
+            }
+            Request::Authorize(_, login) => {
+                if matches!(login, Login::Qr) {
+                    self.prefer_phone = false;
+                    self.qr_requested = true;
+                }
+                self.call(
+                    native,
+                    Job::Auth,
+                    match login {
+                        Login::Phone(number) => Command::SetPhoneNumber(number),
+                        Login::Qr => Command::RequestQrCode,
+                        Login::Code(code) => Command::CheckCode(code),
+                        Login::Email(email) => Command::SetEmailAddress(email),
+                        Login::EmailCode(code) => Command::CheckEmailCode(code),
+                        Login::Password(password) => Command::CheckPassword(password),
+                    },
+                )
+            }
             Request::LoadChats(_, list) => {
                 self.call(native, Job::Chats(list), Command::LoadChats(list, 50))
             }
@@ -704,6 +743,7 @@ impl Actor {
                     return;
                 }
                 if matches!(job, Job::Init) {
+                    self.pending_keys = None;
                     self.bring = Bringing::WaitingForKeys;
                     self.publish(Update::NeedsCredentials(self.id)).await;
                 }
@@ -723,6 +763,11 @@ impl Actor {
             }
         };
         match (job, response) {
+            (Job::Init, Reply::Ok) => {
+                if let Some(keys) = self.pending_keys.take() {
+                    let _ = self.keys_tx.try_send(keys);
+                }
+            }
             (Job::Chats(list), Reply::Ok) => {
                 self.call(native, Job::ChatIds, Command::GetChats(list, 100))
             }
@@ -938,10 +983,6 @@ async fn contact_search(
         .await;
 }
 
-fn env_credentials() -> Option<ApiCredentials> {
-    let id = std::env::var("TG_API_ID").ok()?.parse().ok()?;
-    ApiCredentials::new(id, std::env::var("TG_API_HASH").ok()?).ok()
-}
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

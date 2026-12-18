@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::{ChatList, ClientError, ForumOffset, MessageTopic};
 
 /// Telegram application credentials. Debug formatting omits the hash.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApiCredentials {
     id: i32,
     hash: String,
@@ -19,6 +20,18 @@ impl ApiCredentials {
             return Err(ClientError::InvalidRequest);
         }
         Ok(Self { id, hash })
+    }
+
+    /// Validated Telegram application identifier.
+    #[must_use]
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+
+    /// Validated 32-digit hexadecimal API hash. Never log this value.
+    #[must_use]
+    pub fn hash(&self) -> &str {
+        &self.hash
     }
 }
 impl fmt::Debug for ApiCredentials {
@@ -279,6 +292,8 @@ pub enum Command {
     SetEmailAddress(String),
     /// Submit the login email code.
     CheckEmailCode(String),
+    /// Reset an incomplete login flow or log out the active authorization state.
+    LogOut,
     /// Add an MTProto proxy entry, optionally enabling it.
     AddProxy(MtprotoProxy, bool),
     /// Stop routing this account through its current proxy.
@@ -396,6 +411,7 @@ impl Command {
             Self::CheckEmailCode(code) => {
                 json!({"@type":"checkAuthenticationEmailCode","code":{"@type":"emailAddressAuthenticationCode","code":code}})
             }
+            Self::LogOut => json!({"@type":"logOut"}),
             Self::AddProxy(proxy, enable) => json!({
                 "@type":"addProxy","proxy":proxy.td_json(),"enable":enable,"comment":"exDesktop-rs"
             }),

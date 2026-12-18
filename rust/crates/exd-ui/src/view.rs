@@ -215,13 +215,13 @@ fn auth(state: &State, p: Palette) -> View<'_> {
                     .on_submit(Msg::SubmitKeys),
             )
             .push(
-                text("应用凭据仅在此次运行中使用。也可从环境变量读取。")
+                text("验证通过后将保存在本机隔离配置中（不随预设导出），之后启动免重填；也可通过环境变量或编译期注入提供。")
                     .size(12)
                     .color(p.muted),
             )
             .push(action(
                 p,
-                "使用应用凭据",
+                "保存并继续",
                 Msg::SubmitKeys,
                 Emphasis::Primary,
             ));
@@ -233,11 +233,16 @@ fn auth(state: &State, p: Palette) -> View<'_> {
         });
         form = form
             .push(
-                text("在 Telegram 的设备设置中扫描二维码。")
+                text("在手机 Telegram「设置 → 设备 → 关联桌面设备」扫描二维码（过期会自动刷新）。")
                     .size(13)
                     .color(p.muted),
             )
-            .push(action(p, "重新请求二维码", Msg::Qr, Emphasis::Quiet));
+            .push(action(
+                p,
+                "改用手机号登录",
+                Msg::UsePhoneLogin,
+                Emphasis::Quiet,
+            ));
     } else {
         let field = match &state.auth {
             AuthState::WaitPhoneNumber => Some(("手机号码（含国际区号）", "发送验证码", false)),

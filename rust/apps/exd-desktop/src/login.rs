@@ -1,4 +1,4 @@
-//! Interactive login reads application credentials from the process environment.
+//! Interactive login resolves Telegram application credentials from env, build, or local config.
 use std::{
     env,
     io::{self, Write},
@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use exd_core::Credentials;
 use exd_privacy::PrivacyLayer;
 use exd_proto::{
     ApiCredentials, AuthState, ChatList, ClientError, Command, Event, Reply, TdSession,
@@ -13,6 +14,45 @@ use exd_proto::{
 use exd_store::Store;
 
 use crate::{Result, USAGE, WAIT, diagnostics};
+
+fn parse_credentials(id: Option<&str>, hash: Option<&str>) -> Option<ApiCredentials> {
+    let id = id?.trim().parse::<i32>().ok()?;
+    let hash = hash?.trim();
+    ApiCredentials::new(id, hash.to_owned()).ok()
+}
+
+fn resolve_from(
+    runtime: Option<ApiCredentials>,
+    baked: Option<ApiCredentials>,
+    saved: &Credentials,
+) -> Option<ApiCredentials> {
+    let persisted = saved
+        .telegram_api_id
+        .zip(saved.telegram_api_hash.as_deref())
+        .and_then(|(id, hash)| ApiCredentials::new(id, hash.trim().to_owned()).ok());
+    runtime.or(baked).or(persisted)
+}
+
+pub(crate) fn resolve_credentials(saved: &Credentials) -> Option<ApiCredentials> {
+    let runtime = parse_credentials(
+        env::var("TG_API_ID").ok().as_deref(),
+        env::var("TG_API_HASH").ok().as_deref(),
+    )
+    .or_else(|| {
+        parse_credentials(
+            env::var("TDESKTOP_API_ID").ok().as_deref(),
+            env::var("TDESKTOP_API_HASH").ok().as_deref(),
+        )
+    });
+    let baked =
+        parse_credentials(option_env!("TG_API_ID"), option_env!("TG_API_HASH")).or_else(|| {
+            parse_credentials(
+                option_env!("TDESKTOP_API_ID"),
+                option_env!("TDESKTOP_API_HASH"),
+            )
+        });
+    resolve_from(runtime, baked, saved)
+}
 
 pub(crate) async fn run(mut args: impl Iterator<Item = String>) -> Result {
     let (mut qr, mut account_id) = (false, 1);
@@ -23,11 +63,12 @@ pub(crate) async fn run(mut args: impl Iterator<Item = String>) -> Result {
             _ => return Err(USAGE.into()),
         }
     }
-    let credentials = application_credentials()?;
     let root = exd_core::data_dir()?;
     reject_workspace_path(&root)?;
+    let mut config = exd_core::AppConfig::load(&root)?;
+    let credentials = resolve_credentials(&config.credentials)
+        .ok_or("headless-login requires TG_API_ID and TG_API_HASH")?;
     let _logs = diagnostics(&root)?;
-    let config = exd_core::AppConfig::load(&root)?;
     let store = Store::open(root.join("store.sqlite3")).await?;
     let mut session = TdSession::open_account(&root, account_id).await?;
     let tdlib = session
@@ -41,23 +82,20 @@ pub(crate) async fn run(mut args: impl Iterator<Item = String>) -> Result {
             tdlib.to_string_lossy().into_owned(),
         )
         .await?;
-    let mut privacy = PrivacyLayer::new(config.settings.privacy, account, tdlib);
-    let result = login(&mut session, &mut privacy, credentials, qr).await;
+    let mut privacy = PrivacyLayer::new(config.settings.privacy.clone(), account, tdlib);
+    let result = login(
+        &mut session,
+        &mut privacy,
+        &root,
+        &mut config,
+        credentials,
+        qr,
+    )
+    .await;
     let closed = session.close().await;
     result?;
     closed?;
     Ok(())
-}
-
-fn application_credentials() -> Result<ApiCredentials> {
-    let id =
-        env::var("TG_API_ID").map_err(|_| "headless-login requires TG_API_ID and TG_API_HASH")?;
-    let hash =
-        env::var("TG_API_HASH").map_err(|_| "headless-login requires TG_API_ID and TG_API_HASH")?;
-    let id = id
-        .parse()
-        .map_err(|_| "TG_API_ID must be a positive integer")?;
-    ApiCredentials::new(id, hash).map_err(|_| "invalid application credentials".into())
 }
 
 pub(crate) fn reject_workspace_path(root: &Path) -> Result {
@@ -85,6 +123,8 @@ fn absolute_without_creation(root: &Path) -> Result<PathBuf> {
 async fn login(
     session: &mut TdSession,
     privacy: &mut PrivacyLayer,
+    root: &Path,
+    config: &mut exd_core::AppConfig,
     credentials: ApiCredentials,
     qr: bool,
 ) -> Result {
@@ -103,14 +143,17 @@ async fn login(
         };
         match authorization_state {
             AuthState::WaitTdlibParameters => {
-                session
-                    .initialize(
-                        credentials
-                            .take()
-                            .ok_or("TDLib requested its parameters twice")?,
-                        WAIT,
-                    )
-                    .await?
+                let keys = credentials
+                    .take()
+                    .ok_or("TDLib requested its parameters twice")?;
+                session.initialize(keys.clone(), WAIT).await?;
+                if config.credentials.telegram_api_id != Some(keys.id())
+                    || config.credentials.telegram_api_hash.as_deref() != Some(keys.hash())
+                {
+                    config.credentials.telegram_api_id = Some(keys.id());
+                    config.credentials.telegram_api_hash = Some(keys.hash().to_owned());
+                    let _ = config.save(root);
+                }
             }
             AuthState::WaitPhoneNumber if qr => submit(session, Command::RequestQrCode).await?,
             AuthState::WaitPhoneNumber => {
@@ -235,4 +278,42 @@ fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_resolution_prefers_runtime_then_baked_then_persisted() {
+        let saved = Credentials {
+            telegram_api_id: Some(300),
+            telegram_api_hash: Some("c".repeat(32)),
+            ..Credentials::default()
+        };
+        let baked = ApiCredentials::new(200, "b".repeat(32)).ok();
+        let runtime = ApiCredentials::new(100, "a".repeat(32)).ok();
+
+        let first = resolve_from(runtime.clone(), baked.clone(), &saved);
+        assert_eq!(first.as_ref().map(ApiCredentials::id), Some(100));
+
+        let second = resolve_from(None, baked, &saved);
+        assert_eq!(second.as_ref().map(ApiCredentials::id), Some(200));
+
+        let third = resolve_from(None, None, &saved);
+        assert_eq!(third.as_ref().map(ApiCredentials::id), Some(300));
+        assert_eq!(
+            third.as_ref().map(ApiCredentials::hash),
+            Some("c".repeat(32).as_str())
+        );
+
+        let invalid = Credentials {
+            telegram_api_id: Some(300),
+            telegram_api_hash: Some("short".into()),
+            ..Credentials::default()
+        };
+        assert!(resolve_from(None, None, &invalid).is_none());
+        assert!(parse_credentials(Some("  42 "), Some(&"0".repeat(32))).is_some());
+        assert!(parse_credentials(Some(""), Some(&"0".repeat(32))).is_none());
+    }
 }

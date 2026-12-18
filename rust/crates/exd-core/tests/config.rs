@@ -36,8 +36,15 @@ fn preset_allowlist() -> Result {
     let mut config = AppConfig::default();
     config.credentials.api_key = Some("private-one".into());
     config.credentials.proxy_secret = Some("private-two".into());
+    config.credentials.telegram_api_id = Some(424_242);
+    config.credentials.telegram_api_hash = Some("0123456789abcdef0123456789abcdef".into());
     let data = SettingsPreset::capture("work".into(), &config).export()?;
-    assert!(!data.contains("private-") && !data.contains("credentials"));
+    assert!(
+        !data.contains("private-")
+            && !data.contains("credentials")
+            && !data.contains("424242")
+            && !data.contains("0123456789abcdef")
+    );
     let preset = SettingsPreset::import(
         r#"{"v":0,"name":"mobile","settings":{"media_cache_mib":16,"proxy":{"secret":"bad"}}}"#,
     )?;
@@ -45,6 +52,11 @@ fn preset_allowlist() -> Result {
     preset.apply(&mut config)?;
     assert_eq!(config.settings.media_cache_mib, 16);
     assert_eq!(config.credentials.api_key.as_deref(), Some("private-one"));
+    assert_eq!(config.credentials.telegram_api_id, Some(424_242));
+    assert_eq!(
+        config.credentials.telegram_api_hash.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
     assert!(SettingsPreset::import(r#"{"v":2,"name":"x","settings":{}}"#).is_err());
     Ok(())
 }

@@ -84,6 +84,9 @@ jobs:
           cargo test --locked --workspace
 
       - name: Package and verify
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID || secrets.TDESKTOP_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH || secrets.TDESKTOP_API_HASH }}
         run: scripts/package_macos.sh --arch "${{ matrix.arch }}" --dmg
 
       - name: Upload distribution artifacts

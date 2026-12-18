@@ -3,13 +3,14 @@ mod account;
 
 use exd_core::{AppConfig, Privacy};
 use exd_plugins::PluginEngine;
-use exd_proto::{MtprotoProxy, TdSession};
+use exd_proto::{ApiCredentials, MtprotoProxy, TdSession};
 use exd_store::Store;
 use exd_tgws::{Gateway, Proxy, Secret, Summary};
-use exd_ui::bridge::{Request, Update};
+use exd_ui::bridge::{Login, Request, Update};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -25,6 +26,7 @@ struct Preferences {
     privacy: Privacy,
     proxy: Option<MtprotoProxy>,
     save_folder: Option<PathBuf>,
+    credentials: Option<ApiCredentials>,
 }
 
 impl Preferences {
@@ -92,9 +94,11 @@ struct Runtime {
     store: Store,
     config: AppConfig,
     accounts: BTreeMap<i64, Slot>,
+    prefer_phone: BTreeSet<i64>,
     out: mpsc::Sender<Update>,
     active: watch::Sender<i64>,
     preferences: watch::Sender<Preferences>,
+    keys_tx: mpsc::Sender<ApiCredentials>,
     proxy: Option<LocalProxy>,
     media: MediaHandle,
     plugins: Worker,
@@ -126,10 +130,13 @@ pub(crate) async fn run(
         .first()
         .map_or(1, |account| account.id);
     let (active, _) = watch::channel(initial);
+    let (keys_tx, mut keys_rx) = mpsc::channel::<ApiCredentials>(8);
+    let resolved_keys = crate::login::resolve_credentials(&config.credentials);
     let (preferences, _) = watch::channel(Preferences {
         privacy: config.settings.privacy.clone(),
         proxy: None,
         save_folder: config.save_folder.clone(),
+        credentials: resolved_keys,
     });
     let cache_bytes = usize::try_from(config.settings.media_cache_mib)
         .unwrap_or(64)
@@ -144,9 +151,11 @@ pub(crate) async fn run(
         store,
         config,
         accounts: BTreeMap::new(),
+        prefer_phone: BTreeSet::new(),
         out,
         active,
         preferences,
+        keys_tx,
         proxy: None,
         media: media.clone(),
         plugins,
@@ -177,6 +186,9 @@ pub(crate) async fn run(
                             app.status("无法打开该账号的数据目录").await;
                         }
                     }
+                    Request::UsePhoneLogin(id) => {
+                        app.use_phone_login(id).await;
+                    }
                     Request::SaveConfig(cfg) => app.configure(*cfg, false).await,
                     Request::Plugin(request) => {
                         plugins::handle_request(&app.root, &mut app.config, &app.plugins, request).await;
@@ -192,6 +204,9 @@ pub(crate) async fn run(
                     }
                     Request::DownloadMedia(..) => {}
                     request => {
+                        if let Request::Authorize(id, Login::Qr) = &request {
+                            app.prefer_phone.remove(id);
+                        }
                         if matches!(&request, Request::Open(..) | Request::CloseChat(..)) {
                             app.plugins.invalidate_send();
                         }
@@ -250,6 +265,9 @@ pub(crate) async fn run(
                 {
                     let _ = slot.inbox.try_send(Request::DownloadMedia(account, file_id));
                 }
+            }
+            Some(keys) = keys_rx.recv() => {
+                app.persist_credentials(keys).await;
             }
         }
     }
@@ -316,6 +334,8 @@ impl Runtime {
             self.active.subscribe(),
             self.preferences.subscribe(),
             self.media.clone(),
+            self.keys_tx.clone(),
+            self.prefer_phone.contains(&id),
         );
         let joined = tokio::spawn(async move {
             actor.run(session, rx, shutdown).await;
@@ -356,10 +376,12 @@ impl Runtime {
             }
         }
         let proxy = self.proxy.as_ref().map(|p| p.endpoint.clone());
+        let credentials = crate::login::resolve_credentials(&config.credentials);
         let prefs = Preferences {
             privacy: config.settings.privacy.clone(),
             proxy: proxy.clone(),
             save_folder: config.save_folder.clone(),
+            credentials,
         };
         self.preferences.send_if_modified(|previous| {
             if *previous == prefs {
@@ -393,6 +415,44 @@ impl Runtime {
             let _ = self.out.send(Update::Saved).await;
         } else {
             self.status("设置未写入磁盘").await;
+        }
+    }
+
+    async fn persist_credentials(&mut self, keys: ApiCredentials) {
+        let changed = self.config.credentials.telegram_api_id != Some(keys.id())
+            || self.config.credentials.telegram_api_hash.as_deref() != Some(keys.hash());
+        self.preferences.send_modify(|prefs| {
+            prefs.credentials = Some(keys.clone());
+        });
+        if !changed {
+            return;
+        }
+        self.config.credentials.telegram_api_id = Some(keys.id());
+        self.config.credentials.telegram_api_hash = Some(keys.hash().to_owned());
+        let snapshot = self.config.clone();
+        let root = self.root.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || snapshot.save(&root)).await,
+            Ok(Ok(()))
+        ) {
+            self.status("应用凭据已启用，但未能写入本机配置").await;
+        }
+    }
+
+    async fn use_phone_login(&mut self, id: i64) {
+        self.prefer_phone.insert(id);
+        if let Some(mut slot) = self.accounts.remove(&id) {
+            let _ = slot.inbox.try_send(Request::UsePhoneLogin(id));
+            if tokio::time::timeout(Duration::from_secs(4), &mut slot.joined)
+                .await
+                .is_err()
+            {
+                let _ = slot.close.send(());
+                let _ = slot.joined.await;
+            }
+        }
+        if self.select(id).await.is_err() {
+            self.status("无法切换到手机号登录").await;
         }
     }
 

@@ -390,6 +390,8 @@ pub enum Request {
     Credentials(i64, ApiCredentials),
     /// Send a login form action to the account.
     Authorize(i64, Login),
+    /// Switch an unauthenticated QR session back to phone number login.
+    UsePhoneLogin(i64),
     /// Load more conversations in one folder.
     LoadChats(i64, ChatList),
     /// Open chat and fetch its latest history and details.

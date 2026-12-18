@@ -43,6 +43,14 @@ codesign --verify --deep --strict --verbose=2 target/dist/exDesktop-rs.app
 
 默认架构为当前 Mac，输出到 `rust/target/dist/`。用 `--arch x86_64|arm64` 和 `--out DIR` 可选择架构与输出目录。`--dmg` 同时生成 DMG、ZIP 和 `SHA256SUMS`。DMG 里有应用与 `/Applications` 快捷方式。
 
+如需像原版 Release 一样打开直接扫码登录，打包时传入你自己在 [my.telegram.org](https://my.telegram.org) 申请的 `TG_API_ID` / `TG_API_HASH`（或在 GitHub 仓库 Secrets 中配置 `TG_API_ID` / `TG_API_HASH`）：
+
+~~~sh
+TG_API_ID=你的ID TG_API_HASH=你的32位哈希 scripts/package_macos.sh --dmg
+~~~
+
+即使未在编译期注入，首次在登录页填入一次应用凭据并通过验证后，也会自动保存在本机隔离配置 `~/Library/Application Support/exDesktop-rs/config.json`（不随设置预设导出），之后启动直接进入二维码扫码登录（可点击切换手机号登录）。
+
 确认哈希后可将应用拖入「应用程序」。已有副本时用 Finder 替换整个应用包。以下命令适用于首次安装和已核验的 ad-hoc 签名副本。
 
 ~~~sh

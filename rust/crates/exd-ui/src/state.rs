@@ -200,6 +200,7 @@ pub(crate) enum Msg {
     AuthInput(String),
     SubmitAuth,
     Qr,
+    UsePhoneLogin,
     ExportPreset,
     ImportPreset,
     ImportPresetResult(Option<String>),
@@ -1210,6 +1211,7 @@ impl State {
                 }
             }
             Msg::Qr => self.request(Request::Authorize(self.active, Login::Qr)),
+            Msg::UsePhoneLogin => self.request(Request::UsePhoneLogin(self.active)),
             Msg::ExportPreset => {
                 match SettingsPreset::capture("exDesktop".into(), &self.cfg).export() {
                     Ok(json) => {

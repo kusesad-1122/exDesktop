@@ -306,6 +306,10 @@ pub struct Credentials {
     pub api_key: Option<String>,
     /// Hexadecimal local proxy secret.
     pub proxy_secret: Option<String>,
+    /// Local Telegram application ID.
+    pub telegram_api_id: Option<i32>,
+    /// Local Telegram application API hash.
+    pub telegram_api_hash: Option<String>,
 }
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
