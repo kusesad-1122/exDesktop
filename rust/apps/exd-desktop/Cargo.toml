@@ -19,6 +19,7 @@ sha2.workspace = true
 dirs.workspace = true
 exd-store.workspace = true
 exd-privacy.workspace = true
+exd-plugins.workspace = true
 exd-tgws.workspace = true
 tempfile.workspace = true
 rpassword.workspace = true

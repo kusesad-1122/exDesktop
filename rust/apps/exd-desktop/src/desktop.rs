@@ -45,6 +45,13 @@ pub(crate) fn run(
         config.settings.privacy.hide_phone = true;
         config.settings.proxy.enabled = false;
         config.settings.appearance.gpu_blur = mode == Mode::Fixture;
+        if matches!(mode, Mode::Benchmark | Mode::MediaBenchmark) {
+            config.settings.plugins.enabled = false;
+        }
+        if scene.is_plugin() {
+            config.settings.plugins.enabled = true;
+            config.settings.privacy.streamer_mode = scene == FixtureScene::PluginStreamer;
+        }
         if scene.is_media() || mode == Mode::MediaBenchmark {
             config.settings.appearance.gpu_blur = true;
             config.settings.privacy.streamer_mode = scene == FixtureScene::MediaStreamer;
@@ -60,6 +67,9 @@ pub(crate) fn run(
             Mode::Live => super::runtime::run(root, cfg, rx, out.clone()).await,
             Mode::MediaBenchmark => super::fixture::run_media(&root, cfg, rx, out.clone()).await,
             _ if scene.is_media() => super::fixture::run_media(&root, cfg, rx, out.clone()).await,
+            _ if scene.is_plugin() => {
+                super::plugin_fixture::run(&root, cfg, rx, out.clone(), scene).await
+            }
             _ => {
                 super::fixture::run(&root, cfg, rx, out.clone(), scene == FixtureScene::Chat).await
             }
@@ -122,6 +132,45 @@ pub(crate) fn media_fixture(
                     Some("chat") | None => FixtureScene::Media,
                     Some("lightbox") => FixtureScene::MediaLightbox,
                     Some("streamer") => FixtureScene::MediaStreamer,
+                    _ => return Err(crate::USAGE.into()),
+                };
+            }
+            "--exit-after" => {
+                let seconds: u64 = args.next().ok_or("expected idle seconds")?.parse()?;
+                if !(2..=120).contains(&seconds) || exit.is_some() {
+                    return Err(crate::USAGE.into());
+                }
+                exit = Some(Duration::from_secs(seconds));
+            }
+            "--screenshot" => {
+                if screenshot.is_some() {
+                    return Err(crate::USAGE.into());
+                }
+                screenshot = Some(PathBuf::from(
+                    args.next().ok_or("expected screenshot path")?,
+                ));
+            }
+            _ => return Err(crate::USAGE.into()),
+        }
+    }
+    run(runtime, Mode::Fixture, exit, scene, screenshot)
+}
+
+pub(crate) fn plugin_fixture(
+    runtime: &tokio::runtime::Runtime,
+    mut args: impl Iterator<Item = String>,
+) -> Result {
+    let mut scene = FixtureScene::Plugins;
+    let mut exit = None;
+    let mut screenshot = None;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--scene" => {
+                scene = match args.next().as_deref() {
+                    Some("plugins") => FixtureScene::Plugins,
+                    Some("audit") => FixtureScene::PluginAudit,
+                    Some("chat") => FixtureScene::PluginChat,
+                    Some("streamer") => FixtureScene::PluginStreamer,
                     _ => return Err(crate::USAGE.into()),
                 };
             }

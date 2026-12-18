@@ -4,6 +4,9 @@ mod fixture;
 mod login;
 mod media;
 mod media_fixture;
+mod plugin_fixture;
+mod plugin_host;
+mod plugins;
 mod runtime;
 mod smoke;
 
@@ -14,7 +17,7 @@ use exd_ui::{FixtureScene, Mode};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: exd-desktop [--check-media-gpu | --check-gpu | --gpu-bench | --media-fixture [--scene chat|lightbox|streamer] [--screenshot PATH] [--exit-after SECONDS] | --media-bench | --ui-fixture [--scene home|chat|settings|appearance|privacy] [--exit-after SECONDS] | --idle-check | --check-tdlib | --dry-smoke [--with-tgws] | --headless-login [--qr] [--account-id ID]]";
+const USAGE: &str = "usage: exd-desktop [--check-plugins | --plugin-fixture [--scene plugins|audit|chat|streamer] [--screenshot PATH] [--exit-after SECONDS] | --check-media-gpu | --check-gpu | --gpu-bench | --media-fixture [--scene chat|lightbox|streamer] [--screenshot PATH] [--exit-after SECONDS] | --media-bench | --ui-fixture [--scene home|chat|settings|appearance|privacy] [--exit-after SECONDS] | --idle-check | --check-tdlib | --dry-smoke [--with-tgws] | --headless-login [--qr] [--account-id ID]]";
 
 fn diagnostics(root: &Path) -> Result<tracing_appender::non_blocking::WorkerGuard> {
     let logs = exd_core::install_diagnostics(root)?;
@@ -34,6 +37,7 @@ fn main() -> Result {
         None => desktop::run(&runtime, Mode::Live, None, FixtureScene::default(), None),
         Some("--ui-fixture") => desktop::fixture(&runtime, args),
         Some("--media-fixture") => desktop::media_fixture(&runtime, args),
+        Some("--plugin-fixture") => desktop::plugin_fixture(&runtime, args),
         Some("--media-bench") if args.next().is_none() => desktop::run(
             &runtime,
             Mode::MediaBenchmark,
@@ -61,6 +65,10 @@ fn main() -> Result {
 
 async fn headless(command: Option<&str>, mut args: impl Iterator<Item = String>) -> Result {
     match command {
+        Some("--check-plugins") if args.next().is_none() => {
+            exd_plugins::check_plugins().await?;
+            Ok(())
+        }
         Some("--check-media-gpu") if args.next().is_none() => media_fixture::check().await,
         Some("--check-gpu") if args.next().is_none() => {
             exd_ui::gpu::check_gpu().await?;

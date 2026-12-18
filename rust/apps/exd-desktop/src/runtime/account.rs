@@ -6,6 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use exd_plugins::{ChatMutation, HostFailure};
 use exd_privacy::{PrivacyLayer, Radar};
 use exd_proto::{
     ApiCredentials, AuthState, Chat, ChatAction, ChatIndex, ChatList, ClientError, Command, Event,
@@ -13,7 +14,7 @@ use exd_proto::{
     TdRequests, TdSession,
 };
 use exd_store::Account;
-use exd_ui::bridge::{Details, HistoryPage, Login, Request, Update};
+use exd_ui::bridge::{Details, HistoryPage, HostChatRequest, Login, Request, Update};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
@@ -424,6 +425,87 @@ impl Actor {
         }
     }
 
+    fn plugin_chat(&mut self, native: &TdRequests, call: HostChatRequest) {
+        let HostChatRequest {
+            context,
+            mutation,
+            reply,
+        } = call;
+        let chat = context.chat;
+        let Some(timeline) = self
+            .timeline
+            .as_ref()
+            .filter(|timeline| timeline.chat == chat)
+        else {
+            let _ = reply.send(Err(HostFailure::StaleContext));
+            return;
+        };
+        if context.account != self.id
+            || !context.is_current()
+            || !matches!(self.auth, AuthState::Ready)
+            || self.jobs.len() >= 96
+        {
+            let _ = reply.send(Err(HostFailure::StaleContext));
+            return;
+        }
+        let selected = match &mutation {
+            ChatMutation::Send(text) => {
+                if text.chat_id != chat || text.topic != context.topic {
+                    let _ = reply.send(Err(HostFailure::StaleContext));
+                    return;
+                }
+                None
+            }
+            ChatMutation::Edit { message, .. } | ChatMutation::Delete(message) => Some(*message),
+        };
+        if selected.is_some_and(|message| {
+            context.message != Some(message)
+                || !timeline
+                    .messages
+                    .get(&message)
+                    .is_some_and(|message| message.is_outgoing && message.sending_state.is_none())
+        }) {
+            let _ = reply.send(Err(HostFailure::StaleContext));
+            return;
+        }
+        let job = if matches!(&mutation, ChatMutation::Send(_)) {
+            Job::Sent(chat)
+        } else {
+            Job::Quiet
+        };
+        let wants_message = !matches!(&mutation, ChatMutation::Delete(_));
+        let Some(command) = self
+            .privacy
+            .outbound(crate::plugin_host::command(&context, mutation))
+        else {
+            let _ = reply.send(Err(HostFailure::StaleContext));
+            return;
+        };
+        let native = native.clone();
+        self.jobs.spawn(async move {
+            if !context.is_current() || reply.is_closed() {
+                let _ = reply.send(Err(HostFailure::StaleContext));
+                return (Job::Quiet, Ok(Reply::Ok));
+            }
+            let response = native.call(command, Duration::from_secs(8)).await;
+            let accepted = if wants_message {
+                matches!(&response, Ok(Reply::Message(message)) if message.chat_id == chat)
+            } else {
+                matches!(&response, Ok(Reply::Ok))
+            };
+            let _ = reply.send(if accepted {
+                Ok(None)
+            } else {
+                Err(HostFailure::Failed)
+            });
+            if accepted {
+                (job, response)
+            } else {
+                (Job::Quiet, Ok(Reply::Ok))
+            }
+        });
+    }
+
     async fn request(&mut self, native: &TdRequests, request: Request) {
         match request {
             Request::Credentials(_, keys)
@@ -512,6 +594,7 @@ impl Actor {
             Request::Send(_, send) => {
                 self.call(native, Job::Sent(send.chat_id), Command::SendText(send))
             }
+            Request::HostChat(request) => self.plugin_chat(native, request),
             Request::Forward { from, id, to, .. } => self.call(
                 native,
                 Job::Auth,

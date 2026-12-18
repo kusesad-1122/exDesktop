@@ -57,6 +57,14 @@ pub enum FixtureScene {
     MediaLightbox,
     /// Open the media chat with streamer-mode masking enabled.
     MediaStreamer,
+    /// Present the installed plugin catalog over the dashboard.
+    Plugins,
+    /// Present the activity journal.
+    PluginAudit,
+    /// Show the results of real plugin hooks in a local chat fixture.
+    PluginChat,
+    /// Show the same local plugin conversation with streamer masking enabled.
+    PluginStreamer,
 }
 
 impl FixtureScene {
@@ -65,6 +73,14 @@ impl FixtureScene {
         matches!(
             self,
             Self::Media | Self::MediaLightbox | Self::MediaStreamer
+        )
+    }
+
+    /// Whether this scene uses the explicit plugin fixture actor.
+    pub fn is_plugin(self) -> bool {
+        matches!(
+            self,
+            Self::Plugins | Self::PluginAudit | Self::PluginChat | Self::PluginStreamer
         )
     }
 }

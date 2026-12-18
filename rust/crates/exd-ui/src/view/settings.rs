@@ -414,12 +414,21 @@ fn sections<'a>(s: &'a State, p: Palette, page: Page, query: &str) -> Vec<View<'
             .group(
                 "",
                 [
-                    f.includes("插件引擎 plugins catalog")
-                        .then(|| value(p, "插件引擎", "未接入")),
+                    f.includes("插件引擎 plugins catalog").then(|| {
+                        value(
+                            p,
+                            "插件引擎",
+                            if s.cfg.settings.plugins.enabled {
+                                "运行中"
+                            } else {
+                                "已停止"
+                            },
+                        )
+                    }),
                     f.link(
                         "exDesktop 目录",
                         "plugins catalog",
-                        project_link("https://github.com/metawka/exDesktop"),
+                        Msg::ShowSettings(Page::Plugins),
                     ),
                 ],
                 "",
@@ -875,7 +884,7 @@ fn value<'a>(p: Palette, title: &'static str, value: &'a str) -> View<'a> {
     )
 }
 
-fn switch<'a>(p: Palette, on: bool, msg: impl Into<Option<Msg>>) -> View<'a> {
+pub(super) fn switch<'a>(p: Palette, on: bool, msg: impl Into<Option<Msg>>) -> View<'a> {
     let message = msg.into();
     toggler(on)
         .size(17)

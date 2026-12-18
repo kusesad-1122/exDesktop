@@ -1,13 +1,21 @@
 //! Owned data carried between the window and its asynchronous account actors.
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
-use exd_core::AppConfig;
+use exd_core::{AppConfig, PluginSecurityLevel, PluginsConfig};
 use exd_media::{ImageSource, NativeFrame, Voice};
+use exd_plugins::{
+    ChatMutation, HostContext, HostOutcome, InputContext, InstallPreview, MenuAction,
+    MessageContext, MessageDecoration, Permission, PermissionGrant, PluginSnapshot,
+};
 use exd_privacy::{Fold, HistoryEntry, PasteWarning, RadarRule};
 use exd_proto::{
     ApiCredentials, AuthState, Chat, ChatList, Event, ForumTopic, Profile, SendText, StickerFormat,
 };
-use exd_store::{AccountInfo, RadarHit, Snapshot};
+use exd_store::{AccountInfo, PluginAuditEntry, RadarHit, Snapshot};
 
 /// A decoded representation requested for one media message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -324,6 +332,54 @@ pub struct AudioState {
     pub rate: f32,
 }
 
+/// One externally authorized chat mutation for the bound account actor.
+pub struct HostChatRequest {
+    /// Revocable active chat identity.
+    pub context: HostContext,
+    /// Requested mutation.
+    pub mutation: ChatMutation,
+    /// Completion channel with a redacted result.
+    pub reply: tokio::sync::oneshot::Sender<HostOutcome>,
+}
+
+/// One desktop operation that must run through the window.
+#[derive(Clone)]
+pub enum HostUiAction {
+    /// Read the macOS clipboard through the window backend.
+    ReadClipboard,
+    /// Write approved text to the clipboard.
+    WriteClipboard(String),
+    /// Present a link to the user for confirmation.
+    ConfirmLink(String),
+}
+
+/// Completion for a single window operation, shared only to carry cloneable updates.
+#[derive(Clone)]
+pub struct HostUiReply(Arc<Mutex<Option<tokio::sync::oneshot::Sender<HostOutcome>>>>);
+
+impl HostUiReply {
+    /// Wrap a single-use sender for the window operation.
+    pub fn new(sender: tokio::sync::oneshot::Sender<HostOutcome>) -> Self {
+        Self(Arc::new(Mutex::new(Some(sender))))
+    }
+
+    /// Whether the adapter is still waiting for the result.
+    pub fn pending(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|sender| sender.as_ref().is_some_and(|sender| !sender.is_closed()))
+    }
+
+    /// Send a result at most once.
+    pub fn complete(&self, outcome: HostOutcome) {
+        if let Ok(mut sender) = self.0.lock()
+            && let Some(sender) = sender.take()
+        {
+            let _ = sender.send(outcome);
+        }
+    }
+}
+
 /// A user action sent to the background runtime.
 pub enum Request {
     /// Save changed settings and apply them to all sessions.
@@ -391,8 +447,82 @@ pub enum Request {
     MediaSave(MediaSave),
     /// Request a TDLib download for a file that is not local yet.
     DownloadMedia(i64, i32),
+    /// Manage local plugins or invoke a bounded hook on the background worker.
+    Plugin(PluginRequest),
+    /// Route a plugin mutation through an already selected account.
+    HostChat(HostChatRequest),
     /// Stop proxy and close all sessions.
     Shutdown,
+}
+
+/// A user-selected permission decision and its explicit scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginGrant {
+    /// Capability requested by the manifest.
+    pub permission: Permission,
+    /// Exact declared HTTPS domain or authorized directory, when applicable.
+    pub scope: String,
+    /// Explicit authorization.
+    pub grant: PermissionGrant,
+}
+
+/// Commands supported by the plugin actor.
+pub enum PluginRequest {
+    /// Fetch the current plugin catalog and runtime configuration.
+    Refresh,
+    /// Change the engine master switch.
+    SetEngineEnabled(bool),
+    /// Change protection tier after required risk confirmation.
+    SetSecurityLevel(PluginSecurityLevel, bool),
+    /// Enable or disable a plugin.
+    SetEnabled(String, bool),
+    /// Pin or unpin a plugin.
+    SetPinned(String, bool),
+    /// Read and statically review a user-selected local package.
+    Inspect(u64, PathBuf),
+    /// Confirm installation of the package previously reviewed under the given request ID.
+    Install(u64, Vec<PluginGrant>),
+    /// Abandon a pending local installation.
+    Discard(u64),
+    /// Set a user-selected permission decision.
+    SetPermissions(String, Vec<PluginGrant>),
+    /// Update validated settings for the specified plugin.
+    SetConfig(String, BTreeMap<String, serde_json::Value>),
+    /// Read the persisted, sanitized activity journal with optional filters.
+    Audit(u64, Option<String>, Option<String>),
+    /// Transform a composer draft without blocking the window.
+    Input(i64, u64, InputContext),
+    /// Prepare the send through command and before-send hooks.
+    PrepareSend(i64, u64, SendText),
+    /// Compute lightweight badges for a bounded batch of visible messages.
+    Decorate(i64, i64, u64, Vec<MessageContext>),
+    /// Fetch plugin actions for a selected message.
+    Menu(i64, u64, MessageContext),
+    /// Invoke a selected message action.
+    MenuClick(i64, MessageContext, MenuAction),
+}
+
+/// Asynchronous plugin worker responses. Request IDs reject stale chat and dialog updates.
+#[derive(Clone)]
+pub enum PluginUpdate {
+    /// Current catalog and engine preferences.
+    Catalog(PluginsConfig, Arc<Vec<PluginSnapshot>>),
+    /// A parsed, statically reviewed package awaiting user permission choices.
+    Preview(u64, Arc<InstallPreview>),
+    /// Local installation completed or was denied.
+    Installed(u64, bool),
+    /// Sanitized activity journal.
+    Audit(u64, Arc<Vec<PluginAuditEntry>>),
+    /// Current draft transformation result.
+    Input(i64, i64, u64, String),
+    /// A prepared send, or a canceled/consumed command with a user-facing notice.
+    PreparedSend(i64, u64, Option<SendText>, Option<String>),
+    /// Decorations keyed by message ID for the requested visible batch.
+    Decorations(i64, i64, u64, Arc<Vec<(i64, Vec<MessageDecoration>)>>),
+    /// Menu actions for the requested message.
+    Menu(i64, i64, i64, u64, Arc<Vec<MenuAction>>),
+    /// Short, user-facing status. Contains no raw sensitive content.
+    Notice(String),
 }
 
 /// The active login form action. Sensitive inputs are excluded from debug formatting.
@@ -523,6 +653,10 @@ pub enum Update {
     VideoState(VideoState),
     /// Voice transport state changed.
     AudioState(AudioState),
+    /// Plugin worker response.
+    Plugin(PluginUpdate),
+    /// Run a clipboard action or offer a link confirmation in the window.
+    HostUi(HostContext, HostUiAction, HostUiReply),
     /// Shutdown completed.
     Stopped,
 }

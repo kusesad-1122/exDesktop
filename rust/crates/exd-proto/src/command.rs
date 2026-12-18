@@ -318,6 +318,22 @@ pub enum Command {
     GetForumTopics(ForumQuery),
     /// Send text, including a reply or a quote.
     SendText(SendText),
+    /// Edit an existing text message.
+    EditText {
+        /// Owning conversation.
+        chat: i64,
+        /// Existing message ID.
+        message: i64,
+        /// Replacement body.
+        body: String,
+    },
+    /// Delete a message locally for this account.
+    DeleteLocalMessage {
+        /// Owning conversation.
+        chat: i64,
+        /// Existing message ID.
+        message: i64,
+    },
     /// Forward a batch of messages.
     ForwardMessages(Forward),
     /// Start a file download and receive progress through updateFile.
@@ -431,6 +447,17 @@ impl Command {
                     "input_message_content":{"@type":"inputMessageText","text":text(s.text),"clear_draft":true}
                 })
             }
+            Self::EditText {
+                chat,
+                message,
+                body,
+            } => json!({
+                "@type":"editMessageText","chat_id":chat,"message_id":message,"reply_markup":null,
+                "input_message_content":{"@type":"inputMessageText","text":text(body),"clear_draft":false}
+            }),
+            Self::DeleteLocalMessage { chat, message } => json!({
+                "@type":"deleteMessages","chat_id":chat,"message_ids":[message],"revoke":false
+            }),
             Self::ForwardMessages(f) => json!({
                 "@type":"forwardMessages","chat_id":f.chat_id,"topic_id":f.topic,"from_chat_id":f.from_chat_id,
                 "message_ids":f.message_ids,"send_copy":f.send_copy,"remove_caption":f.remove_caption

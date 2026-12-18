@@ -1,4 +1,6 @@
 //! State transitions and bounded requests for the native client.
+mod plugins;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
@@ -18,6 +20,9 @@ use iced::{
     window,
 };
 use tokio::sync::mpsc;
+
+use plugins::PluginUi;
+pub(crate) use plugins::{PluginFilter, PluginMsg, PluginPanel, PluginSection};
 
 use crate::{
     Mode, Options, View,
@@ -218,11 +223,13 @@ pub(crate) enum Msg {
     ReleaseMemory,
     MediaBenchFinish,
     Screenshot(window::Screenshot),
+    Plugin(PluginMsg),
 }
 
 pub(crate) enum Modal {
     Paste(Vec<exd_privacy::SecretKind>),
     Link(Link),
+    PluginLink(Link, exd_plugins::HostContext),
     Versions(i64, Arc<Vec<Snapshot>>),
     ReadMessage(i64),
     MessageActions(i64),
@@ -233,6 +240,7 @@ pub(crate) enum Modal {
     NewGroup,
     NewChannel,
     Forward(i64),
+    PluginNotice(String),
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +327,7 @@ pub(crate) struct State {
     pub menu: bool,
     pub settings: Option<SettingsPage>,
     pub settings_search: String,
+    pub plugins: PluginUi,
     pub save_folder: String,
     pub ghost_expanded: bool,
     pub chat_search: Option<String>,
@@ -391,8 +400,13 @@ impl State {
             crate::FixtureScene::Privacy => Some(SettingsPage::Privacy),
             _ => None,
         };
-        let filter = if options.mode == Mode::Fixture && options.scene != crate::FixtureScene::Chat
-        {
+        let filter = if options.mode == Mode::Fixture
+            && !matches!(
+                options.scene,
+                crate::FixtureScene::Chat
+                    | crate::FixtureScene::PluginChat
+                    | crate::FixtureScene::PluginStreamer
+            ) {
             DialogFilter::Groups
         } else {
             DialogFilter::All
@@ -443,6 +457,7 @@ impl State {
             menu: false,
             settings,
             settings_search: String::new(),
+            plugins: PluginUi::new(options.scene),
             save_folder,
             ghost_expanded: false,
             chat_search: None,
@@ -598,6 +613,7 @@ impl State {
     pub fn update(&mut self, message: Msg) -> Task<Msg> {
         match message {
             Msg::Backend(update) => return self.backend(update),
+            Msg::Plugin(message) => return self.plugin_message(message),
             Msg::Window(id, event) => return self.window_event(id, event),
             Msg::Tick(now) => return self.tick(now),
             Msg::Clock => self.home_clock = home_clock(),
@@ -733,6 +749,16 @@ impl State {
             }
             Msg::Menu(visible) => self.menu = visible,
             Msg::ShowSettings(page) => {
+                if page == SettingsPage::Plugins {
+                    self.open_plugins();
+                    return Task::none();
+                }
+                if self.plugins.open {
+                    if self.plugins.installing {
+                        return Task::none();
+                    }
+                    let _ = self.plugin_message(PluginMsg::Close);
+                }
                 self.menu = false;
                 self.settings = Some(page);
                 self.settings_search.clear();
@@ -877,6 +903,10 @@ impl State {
                         Msg::CloseLightbox
                     } else if self.modal.is_some() {
                         Msg::Dismiss
+                    } else if self.plugins.panel.is_some() {
+                        Msg::Plugin(PluginMsg::ClosePanel)
+                    } else if self.plugins.open {
+                        Msg::Plugin(PluginMsg::Close)
                     } else if self.settings.is_some() {
                         Msg::CloseSettings
                     } else if self.menu {
@@ -938,9 +968,10 @@ impl State {
                     self.save();
                 }
             }
-            Msg::Editor(action) => self.editor_action(action),
+            Msg::Editor(action) => return self.editor_action(action),
             Msg::Send => self.send_message(),
             Msg::SetReply(id) => {
+                self.plugins.pending_send = None;
                 self.modal = None;
                 let at_bottom = self.offset >= self.limit() - 35.;
                 self.reply = Some(id);
@@ -963,10 +994,12 @@ impl State {
             }
             Msg::Quote(value) => {
                 if !self.cfg.settings.privacy.streamer_mode {
+                    self.plugins.pending_send = None;
                     self.quote = value;
                 }
             }
             Msg::ClearReply => {
+                self.plugins.pending_send = None;
                 self.reply = None;
                 self.quote.clear();
             }
@@ -978,6 +1011,11 @@ impl State {
                     println!("fixture ime_preedit={active}");
                 }
                 self.preedit = active;
+                if active {
+                    self.plugins.pending_send = None;
+                } else {
+                    return self.schedule_plugin_input();
+                }
             }
             Msg::OpenLightbox(id) => self.open_lightbox(id),
             Msg::CloseLightbox => {
@@ -1058,15 +1096,18 @@ impl State {
                     self.modal = Some(Modal::Link(link));
                 }
             }
-            Msg::MessageActions(id) => self.modal = Some(Modal::MessageActions(id)),
+            Msg::MessageActions(id) => {
+                self.modal = Some(Modal::MessageActions(id));
+                self.query_plugin_menu(id);
+            }
             Msg::CopyLink => {
-                if let Some(Modal::Link(link)) = self.modal.take() {
+                if let Some(link) = self.take_link() {
                     self.status = "已复制经确认的链接".into();
                     return iced::clipboard::write(link.url);
                 }
             }
             Msg::OpenLink => {
-                if let Some(Modal::Link(link)) = self.modal.take()
+                if let Some(link) = self.take_link()
                     && !link
                         .flags
                         .contains(&exd_privacy::LinkFlag::UnsupportedScheme)
@@ -1112,6 +1153,9 @@ impl State {
                 if let Some((_, text)) = self.pending_paste.take() {
                     self.editor
                         .perform(text_editor::Action::Edit(text_editor::Edit::Paste(text)));
+                    self.plugins.pending_send = None;
+                    self.input_warning = false;
+                    return self.schedule_plugin_input();
                 }
                 self.input_warning = false;
             }
@@ -1175,23 +1219,26 @@ impl State {
                 }
             }
             Msg::ImportPreset => return iced::clipboard::read().map(Msg::ImportPresetResult),
-            Msg::ImportPresetResult(Some(value)) => match SettingsPreset::import(&value)
-                .and_then(|preset| preset.apply(&mut self.cfg))
-            {
-                Ok(()) => {
-                    self.set_streamer(self.cfg.settings.privacy.streamer_mode);
-                    self.port = self.cfg.settings.proxy.port.to_string();
-                    self.domain = self
-                        .cfg
-                        .settings
-                        .proxy
-                        .fake_tls_domain
-                        .clone()
-                        .unwrap_or_default();
-                    self.save();
+            Msg::ImportPresetResult(Some(value)) => {
+                let plugins = self.cfg.settings.plugins.clone();
+                match SettingsPreset::import(&value).and_then(|preset| preset.apply(&mut self.cfg))
+                {
+                    Ok(()) => {
+                        self.cfg.settings.plugins = plugins;
+                        self.set_streamer(self.cfg.settings.privacy.streamer_mode);
+                        self.port = self.cfg.settings.proxy.port.to_string();
+                        self.domain = self
+                            .cfg
+                            .settings
+                            .proxy
+                            .fake_tls_domain
+                            .clone()
+                            .unwrap_or_default();
+                        self.save();
+                    }
+                    Err(_) => self.status = "剪贴板中的预设无效".into(),
                 }
-                Err(_) => self.status = "剪贴板中的预设无效".into(),
-            },
+            }
             Msg::ImportPresetResult(None) => {}
         }
         Task::none()
@@ -1199,6 +1246,10 @@ impl State {
 
     fn backend(&mut self, update: Update) -> Task<Msg> {
         match update {
+            Update::Plugin(update) => return self.plugin_backend(update),
+            Update::HostUi(context, action, reply) => {
+                return self.plugin_host_ui(context, action, reply);
+            }
             Update::Accounts(accounts, active) => {
                 self.accounts = accounts;
                 self.active = active;
@@ -1409,6 +1460,9 @@ impl State {
                 self.size = size;
                 self.viewport = size.height;
                 self.dialog_height = (size.height - 52.).max(0.);
+                if self.mode == Mode::Live || self.scene.is_plugin() {
+                    self.request(Request::Plugin(crate::bridge::PluginRequest::Refresh));
+                }
                 if self.mode == Mode::Benchmark {
                     return window::set_mode(id, window::Mode::Fullscreen);
                 }
@@ -1433,6 +1487,13 @@ impl State {
             window::Event::Unfocused if self.mode != Mode::MediaBenchmark => {
                 if !self.capture_mode {
                     self.set_foreground(false);
+                }
+            }
+            window::Event::FileDropped(path) if self.plugins.open => {
+                if self.plugins.panel.is_none()
+                    || matches!(self.plugins.panel, Some(PluginPanel::Import))
+                {
+                    self.inspect_plugin_file(path);
                 }
             }
             window::Event::CloseRequested => return self.stop(),
@@ -1494,7 +1555,8 @@ impl State {
         if self.screenshot_path.is_some()
             && !self.screenshot_requested
             && self.window.is_some()
-            && self.chat.is_some()
+            && self.auth == AuthState::Ready
+            && (self.chat.is_some() || self.scene.is_plugin())
         {
             let started = *self.screenshot_started.get_or_insert(at);
             let loaded = |id: i64, role: MediaRole| {
@@ -1502,6 +1564,20 @@ impl State {
                     || self.media_errors.contains_key(&(id, role))
             };
             let ready = match self.scene {
+                crate::FixtureScene::Plugins => self.plugins.loaded,
+                crate::FixtureScene::PluginAudit => {
+                    self.plugins.loaded && self.plugins.audit_loaded
+                }
+                crate::FixtureScene::PluginChat => {
+                    self.plugins.loaded
+                        && self.chat.is_some()
+                        && self
+                            .plugins
+                            .decorations
+                            .values()
+                            .any(|badges| !badges.is_empty())
+                }
+                crate::FixtureScene::PluginStreamer => self.plugins.loaded && self.chat.is_some(),
                 crate::FixtureScene::MediaStreamer => true,
                 crate::FixtureScene::MediaLightbox => {
                     self.lightbox.is_some()
@@ -1740,6 +1816,7 @@ impl State {
     }
 
     fn sync_media(&mut self) {
+        self.sync_plugin_decorations();
         let ordered = self.visible_ids();
         let lightbox_id = self
             .lightbox
@@ -2177,10 +2254,11 @@ impl State {
         }
     }
 
-    fn editor_action(&mut self, action: text_editor::Action) {
+    fn editor_action(&mut self, action: text_editor::Action) -> Task<Msg> {
         if let text_editor::Action::Edit(text_editor::Edit::Paste(text)) = &action
             && self.cfg.settings.privacy.paste_guard
         {
+            self.plugins.pending_send = None;
             self.seq = self.seq.wrapping_add(1);
             self.pending_paste = Some((self.seq, text.clone()));
             if self
@@ -2191,7 +2269,7 @@ impl State {
                 self.pending_paste = None;
                 self.status = "粘贴检查未完成，请重试。".into();
             }
-            return;
+            return Task::none();
         }
         let edited = action.is_edit();
         self.editor.perform(action);
@@ -2204,6 +2282,12 @@ impl State {
             self.last_activity = Some(Instant::now());
             self.request(Request::Typing(self.active, chat));
         }
+        if edited {
+            self.plugins.pending_send = None;
+            self.schedule_plugin_input()
+        } else {
+            Task::none()
+        }
     }
 
     fn send_message(&mut self) {
@@ -2211,6 +2295,9 @@ impl State {
             || self.pending_paste.is_some()
             || self.auth != AuthState::Ready
             || self.modal.is_some()
+            || self.plugins.open
+            || self.settings.is_some()
+            || self.plugins.pending_send.is_some()
         {
             return;
         }
@@ -2238,22 +2325,27 @@ impl State {
                 });
             ReplyTo { message_id, quote }
         });
-        let req = Request::Send(
-            self.active,
-            SendText {
-                chat_id,
-                topic: self
-                    .reply
-                    .and_then(|id| self.history_by_id.get(&id))
-                    .and_then(|&idx| match &self.history[idx] {
-                        HistoryEntry::Live { message, .. } => message.topic_id,
-                        _ => None,
-                    }),
-                reply_to,
-                text: body.to_owned(),
-            },
-        );
-        if self.send.try_send(req).is_ok() {
+        let send = SendText {
+            chat_id,
+            topic: self
+                .reply
+                .and_then(|id| self.history_by_id.get(&id))
+                .and_then(|&idx| match &self.history[idx] {
+                    HistoryEntry::Live { message, .. } => message.topic_id,
+                    _ => None,
+                }),
+            reply_to,
+            text: body.to_owned(),
+        };
+        if self.plugin_hooks_active() {
+            self.prepare_plugin_send(send);
+        } else {
+            self.submit_send(send);
+        }
+    }
+
+    fn submit_send(&mut self, send: SendText) {
+        if self.send.try_send(Request::Send(self.active, send)).is_ok() {
             self.editor = text_editor::Content::new();
             self.reply = None;
             self.quote.clear();
@@ -2300,6 +2392,10 @@ impl State {
     fn set_streamer(&mut self, enabled: bool) {
         self.cfg.settings.privacy.streamer_mode = enabled;
         if enabled {
+            self.plugins.clear_chat();
+            if !self.plugins.installing {
+                let _ = self.plugin_message(PluginMsg::ClosePanel);
+            }
             self.quote.clear();
             self.status = "主播模式已开启".into();
             self.chat_search = None;
@@ -2312,12 +2408,83 @@ impl State {
             self.media_sync_sig = None;
             self.request(Request::MediaControl(MediaControl::StopAll));
             self.sync_media();
-            if matches!(self.modal, Some(Modal::Link(_))) {
+            if matches!(self.modal, Some(Modal::Link(_) | Modal::PluginLink(..))) {
                 self.modal = None;
             }
         } else {
             self.media_sync_sig = None;
             self.sync_media();
+        }
+    }
+
+    fn take_link(&mut self) -> Option<Link> {
+        match self.modal.take() {
+            Some(Modal::Link(link)) => Some(link),
+            Some(Modal::PluginLink(link, context)) if self.host_ui_current(&context) => Some(link),
+            _ => None,
+        }
+    }
+
+    fn host_ui_current(&self, context: &exd_plugins::HostContext) -> bool {
+        context.is_current()
+            && context.account == self.active
+            && self.chat == Some(context.chat)
+            && !self.streamer().active
+    }
+
+    fn plugin_host_ui(
+        &mut self,
+        context: exd_plugins::HostContext,
+        action: crate::bridge::HostUiAction,
+        reply: crate::bridge::HostUiReply,
+    ) -> Task<Msg> {
+        use crate::bridge::HostUiAction;
+        use exd_plugins::HostFailure;
+
+        if !reply.pending() || !self.host_ui_current(&context) {
+            reply.complete(Err(HostFailure::StaleContext));
+            return Task::none();
+        }
+        match action {
+            HostUiAction::ReadClipboard => iced::clipboard::read().map(move |text| {
+                let result = if !context.is_current() {
+                    Err(HostFailure::StaleContext)
+                } else if text
+                    .as_ref()
+                    .is_some_and(|value| value.len() > exd_plugins::HOST_BODY_LIMIT)
+                {
+                    Err(HostFailure::Limit)
+                } else {
+                    Ok(text)
+                };
+                reply.complete(result);
+                Msg::Clock
+            }),
+            HostUiAction::WriteClipboard(text) => iced::clipboard::write(text.clone()).chain(
+                iced::clipboard::read().map(move |written| {
+                    reply.complete(if written.as_deref() == Some(&text) {
+                        Ok(None)
+                    } else {
+                        Err(HostFailure::Failed)
+                    });
+                    Msg::Clock
+                }),
+            ),
+            HostUiAction::ConfirmLink(url) => {
+                if self.modal.is_none() {
+                    self.modal = Some(Modal::PluginLink(
+                        Link {
+                            url,
+                            flags: Vec::new(),
+                        },
+                        context,
+                    ));
+                    reply.complete(Ok(None));
+                } else {
+                    reply.complete(Err(HostFailure::StaleContext));
+                }
+                Task::none()
+            }
         }
     }
 
@@ -2341,6 +2508,7 @@ impl State {
     }
 
     fn clear_history(&mut self) {
+        self.plugins.clear_chat();
         self.pending_paste = None;
         self.input_warning = false;
         if self.video.take().is_some() || self.audio.take().is_some() {
@@ -2371,6 +2539,7 @@ impl State {
     }
 
     fn history_page(&mut self, page: Arc<HistoryPage>) -> Task<Msg> {
+        self.plugins.reset_decorations();
         let old_offset = self.offset;
         let old_total = self.heights.total();
         let anchor = self
@@ -2684,6 +2853,41 @@ mod tests {
         Content, File, LocalFile, Message, Photo, PhotoSize, RemoteFile, Sender, Sticker,
         StickerFormat,
     };
+
+    #[test]
+    fn plugin_link_requires_window_confirmation_and_current_chat() {
+        use crate::bridge::{HostUiAction, HostUiReply};
+        use exd_plugins::HostContext;
+        use tokio::sync::oneshot;
+
+        let (mut state, mut requests) = composer();
+        let chat = state.chat.expect("fixture has an open chat");
+        let context = HostContext::new(state.active, chat, None, None);
+        let url = "https://example.invalid/from-plugin".to_owned();
+        let (reply, mut result) = oneshot::channel();
+        std::mem::drop(state.plugin_host_ui(
+            context.clone(),
+            HostUiAction::ConfirmLink(url.clone()),
+            HostUiReply::new(reply),
+        ));
+        assert!(matches!(result.try_recv(), Ok(Ok(None))));
+        assert!(matches!(state.modal, Some(Modal::PluginLink(..))));
+        assert!(requests.try_recv().is_err());
+
+        std::mem::drop(state.update(Msg::OpenLink));
+        assert!(matches!(requests.try_recv(), Ok(Request::OpenLink(link)) if link == url));
+
+        let (reply, mut result) = oneshot::channel();
+        std::mem::drop(state.plugin_host_ui(
+            context.clone(),
+            HostUiAction::ConfirmLink(url),
+            HostUiReply::new(reply),
+        ));
+        assert!(matches!(result.try_recv(), Ok(Ok(None))));
+        context.revoke();
+        std::mem::drop(state.update(Msg::OpenLink));
+        assert!(requests.try_recv().is_err());
+    }
 
     fn composer() -> (State, mpsc::Receiver<Request>) {
         let (send, rx) = mpsc::channel(8);

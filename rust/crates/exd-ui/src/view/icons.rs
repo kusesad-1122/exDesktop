@@ -58,6 +58,19 @@ icon!(PIN, "M12 16v6 M7 3h10 M9 3v6l-3 4v2h12v-2l-3-4V3");
 icon!(BOOKMARK, "M6 3h12v18l-6-4-6 4z");
 icon!(ARCHIVE, "M4 8v12h16V8 M3 4h18v4H3z M9 12h6");
 icon!(INFO, "M3 5h18v14H3z M15 5v14 M18 9h1 M18 13h1");
+icon!(
+    GRID,
+    "M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z"
+);
+icon!(LIST, "M4 6h16 M4 12h16 M4 18h16");
+icon!(CHECK, "M21 12a9 9 0 1 1-3-6.7 M8 12l3 3 6-7");
+icon!(DISABLED, "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z M6 18 18 6");
+icon!(FLAG, "M5 21V4h10l1 3h4v8h-9l-1-3H5");
+icon!(
+    SHIELD,
+    "M12 3 4 6v7c0 4 4 7 8 9 4-2 8-5 8-9V6z M8 12l3 3 5-6"
+);
+icon!(CODE, "M8 6 3 12l5 6 M16 6l5 6-5 6 M14 4l-4 16");
 icon!(DOWNLOAD, "M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4");
 icon!(SAVE, "M5 3h11l3 3v15H5z M8 3v6h8V3 M8 21v-7h8v7");
 icon!(PLAY, "M8 5l11 7-11 7z");

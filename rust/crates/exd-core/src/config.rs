@@ -189,6 +189,38 @@ impl Default for Messages {
     }
 }
 
+/// Protection level for the sandboxed plugin engine.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSecurityLevel {
+    /// Default strictest mode: all sensitive capabilities require explicit grant.
+    #[default]
+    Maximum,
+    /// Local text hooks run without repeated confirmation; sensitive capabilities require grant.
+    Standard,
+    /// Relaxed mode after explicit downgrade confirmation; sensitive data egress remains blocked.
+    Optimal,
+}
+
+/// Portable plugin engine preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Master switch for the plugin engine.
+    pub enabled: bool,
+    /// Active protection tier.
+    pub security_level: PluginSecurityLevel,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            security_level: PluginSecurityLevel::Maximum,
+        }
+    }
+}
+
 /// Transport settings, deliberately separated from authentication material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -242,6 +274,8 @@ pub struct Settings {
     pub media_cache_mib: u32,
     /// Network preferences.
     pub proxy: ProxyConfig,
+    /// Plugin engine preferences.
+    pub plugins: PluginsConfig,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -251,6 +285,7 @@ impl Default for Settings {
             messages: Messages::default(),
             media_cache_mib: 64,
             proxy: ProxyConfig::default(),
+            plugins: PluginsConfig::default(),
         }
     }
 }
@@ -439,7 +474,9 @@ impl SettingsPreset {
     /// Rejects unsupported versions or invalid settings.
     pub fn apply(&self, config: &mut AppConfig) -> Result<(), ConfigError> {
         self.validate()?;
+        let plugins = config.settings.plugins.clone();
         config.settings.clone_from(&self.settings);
+        config.settings.plugins = plugins;
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 mod account;
 
 use exd_core::{AppConfig, Privacy};
+use exd_plugins::PluginEngine;
 use exd_proto::{MtprotoProxy, TdSession};
 use exd_store::Store;
 use exd_tgws::{Gateway, Proxy, Secret, Summary};
@@ -17,6 +18,7 @@ use tokio::{
 
 use crate::Result;
 use crate::media::{MediaHandle, ServiceCommand};
+use crate::plugins::{self, Worker};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Preferences {
@@ -95,6 +97,7 @@ struct Runtime {
     preferences: watch::Sender<Preferences>,
     proxy: Option<LocalProxy>,
     media: MediaHandle,
+    plugins: Worker,
 }
 
 pub(crate) async fn run(
@@ -104,6 +107,19 @@ pub(crate) async fn run(
     out: mpsc::Sender<Update>,
 ) -> Result {
     let store = Store::open(root.join("store.sqlite3")).await?;
+    let mut engine =
+        PluginEngine::open(store.clone(), root.clone(), config.settings.plugins.clone()).await?;
+    let (host_sender, mut host_chat) = mpsc::channel::<exd_ui::bridge::HostChatRequest>(16);
+    engine.set_host_adapter(std::sync::Arc::new(
+        crate::plugin_host::DesktopHostAdapter::live(out.clone(), host_sender)?,
+    ));
+    let plugins = Worker::start(
+        engine,
+        config.settings.plugins.clone(),
+        config.settings.privacy.streamer_mode,
+        out.clone(),
+    )
+    .await;
     let initial = store
         .accounts()
         .await?
@@ -133,6 +149,7 @@ pub(crate) async fn run(
         preferences,
         proxy: None,
         media: media.clone(),
+        plugins,
     };
     app.select(initial).await?;
     if app.config.settings.proxy.enabled {
@@ -154,11 +171,16 @@ pub(crate) async fn run(
                         }
                     }
                     Request::SelectAccount(id) => {
+                        app.plugins.invalidate_send();
+                        app.plugins.bind_host_chat(None);
                         if app.select(id).await.is_err() {
                             app.status("无法打开该账号的数据目录").await;
                         }
                     }
                     Request::SaveConfig(cfg) => app.configure(*cfg, false).await,
+                    Request::Plugin(request) => {
+                        plugins::handle_request(&app.root, &mut app.config, &app.plugins, request).await;
+                    }
                     Request::MediaSync(sync) => {
                         media.command(ServiceCommand::Sync(sync)).await;
                     }
@@ -170,6 +192,21 @@ pub(crate) async fn run(
                     }
                     Request::DownloadMedia(..) => {}
                     request => {
+                        if matches!(&request, Request::Open(..) | Request::CloseChat(..)) {
+                            app.plugins.invalidate_send();
+                        }
+                        match &request {
+                            Request::Open(id, chat) if *app.active.borrow() == *id => app.plugins.bind_host_chat(Some((*id, *chat))),
+                            Request::CloseChat(id, chat) => app.plugins.close_host_chat(*id, *chat),
+                            _ => {}
+                        }
+                        if let Request::Send(account, send) = &request
+                            && !app.plugins.consume_send(*account, send)
+                            && app.plugins.requires_prepared()
+                        {
+                            app.plugins.notice("请先完成插件发送前检查").await;
+                            continue;
+                        }
                         let Some(id) = account_id(&request) else {
                             continue;
                         };
@@ -189,6 +226,22 @@ pub(crate) async fn run(
                             }
                         }
                     }
+                }
+            }
+            Some(job) = host_chat.recv() => {
+                let account = job.context.account;
+                if !job.context.is_current() || *app.active.borrow() != account
+                    || app.config.settings.privacy.streamer_mode
+                {
+                    let _ = job.reply.send(Err(exd_plugins::HostFailure::StaleContext));
+                } else if let Some(slot) = app.accounts.get(&account) {
+                    if let Err(error) = slot.inbox.try_send(Request::HostChat(job))
+                        && let Request::HostChat(job) = error.into_inner()
+                    {
+                        let _ = job.reply.send(Err(exd_plugins::HostFailure::Failed));
+                    }
+                } else {
+                    let _ = job.reply.send(Err(exd_plugins::HostFailure::StaleContext));
                 }
             }
             download = downloads.recv() => {
@@ -216,6 +269,7 @@ pub(crate) async fn run(
     }
     app.media.command(ServiceCommand::Shutdown).await;
     let _ = media_joined.await;
+    app.plugins.close().await;
     let _ = app.out.send(Update::Stopped).await;
     Ok(())
 }
@@ -279,6 +333,12 @@ impl Runtime {
 
     async fn configure(&mut self, mut config: AppConfig, start: bool) {
         config.credentials = self.config.credentials.clone();
+        config
+            .settings
+            .plugins
+            .clone_from(&self.config.settings.plugins);
+        let streamer_changed =
+            config.settings.privacy.streamer_mode != self.config.settings.privacy.streamer_mode;
         if start || config.settings.proxy != self.config.settings.proxy {
             if let Some(proxy) = self.proxy.take()
                 && proxy.close().await.is_err()
@@ -316,6 +376,14 @@ impl Runtime {
             ))
             .await;
         self.config = config;
+        if streamer_changed {
+            self.plugins
+                .configure(
+                    self.config.settings.plugins.clone(),
+                    self.config.settings.privacy.streamer_mode,
+                )
+                .await;
+        }
         let snapshot = self.config.clone();
         let root = self.root.clone();
         if matches!(

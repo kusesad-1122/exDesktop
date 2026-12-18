@@ -3,6 +3,7 @@ mod home;
 mod icons;
 mod media;
 mod navigation;
+mod plugins;
 mod settings;
 
 use std::borrow::Cow;
@@ -23,7 +24,7 @@ use crate::{
     Msg, View,
     gpu::Glass,
     media as media_layout, qr, rich,
-    state::{DETAILS_WIDTH, HISTORY_TOP, Modal, State, message_width, row_height},
+    state::{DETAILS_WIDTH, HISTORY_TOP, Modal, PluginMsg, State, message_width, row_height},
     theme::{Emphasis, MEDIUM, Palette},
 };
 
@@ -60,6 +61,9 @@ pub(crate) fn view(state: &State) -> View<'_> {
     }
     if let Some(page) = state.settings {
         shell = stack![shell, settings::overlay(state, p, page)].into();
+    }
+    if state.plugins.open {
+        shell = stack![shell, plugins::overlay(state, p)].into();
     }
     if let Some(modal) = &state.modal {
         shell = stack![shell, overlay(state, modal, p)].into();
@@ -431,6 +435,10 @@ fn chat(state: &State, p: Palette) -> View<'_> {
         row![
             editor,
             counter,
+            state
+                .plugins
+                .sending()
+                .then(|| text("插件检查中").size(11).color(p.muted)),
             icons::button_icon(&icons::SEND, "发送 · ⌘↵", Msg::Send, p, false),
         ]
         .spacing(7)
@@ -642,7 +650,17 @@ fn bubble<'a>(state: &'a State, item: &'a HistoryEntry, p: Palette) -> View<'a> 
         };
         content = content.push(container(message_body).width(Fill).height(Fill).clip(true));
     }
-    let mut controls = row![space::horizontal()]
+    let decoration = (!streamer.active && state.plugin_hooks_active())
+        .then(|| {
+            state
+                .plugins
+                .decorations
+                .get(&id)
+                .and_then(|items| items.first())
+                .map(|item| text(&item.badge).size(10).color(p.muted))
+        })
+        .flatten();
+    let mut controls = row![decoration, space::horizontal()]
         .align_y(Alignment::Center)
         .spacing(4);
     if deleted {
@@ -982,7 +1000,7 @@ fn overlay<'a>(state: &'a State, modal: &'a Modal, p: Palette) -> View<'a> {
             .spacing(11)
             .into()
         }
-        Modal::Link(link) => {
+        Modal::Link(link) | Modal::PluginLink(link, _) => {
             let mut signals = Column::new().spacing(5);
             for &flag in &link.flags {
                 signals = signals.push(text(rich::warning(flag)).size(13).color(p.warning));
@@ -1063,13 +1081,36 @@ fn overlay<'a>(state: &'a State, modal: &'a Modal, p: Palette) -> View<'a> {
             .spacing(9)
             .into()
         }
-        Modal::MessageActions(id) => column![
-            toolbar(p, "消息操作", row![dismiss]),
-            action(p, "读取全文", Msg::OpenMessage(*id), Emphasis::Quiet),
-            action(p, "回复", Msg::SetReply(*id), Emphasis::Quiet),
-            action(p, "转发", Msg::Forward(*id), Emphasis::Quiet),
+        Modal::MessageActions(id) => {
+            let mut actions = column![
+                toolbar(p, "消息操作", row![dismiss]),
+                action(p, "读取全文", Msg::OpenMessage(*id), Emphasis::Quiet),
+                action(p, "回复", Msg::SetReply(*id), Emphasis::Quiet),
+                action(p, "转发", Msg::Forward(*id), Emphasis::Quiet),
+            ]
+            .spacing(6);
+            if state.plugin_hooks_active() {
+                for item in state.plugins.menu.iter() {
+                    actions = actions.push(action(
+                        p,
+                        &item.title,
+                        Msg::Plugin(PluginMsg::MenuClick(*id, item.clone())),
+                        Emphasis::Quiet,
+                    ));
+                }
+            }
+            actions.into()
+        }
+        Modal::PluginNotice(message) => column![
+            toolbar(p, "插件通知", row![dismiss]),
+            text(if state.streamer().active {
+                "内容已遮罩"
+            } else {
+                message
+            })
+            .size(13),
         ]
-        .spacing(6)
+        .spacing(10)
         .into(),
         Modal::Profile => column![
             toolbar(p, "我的资料", row![dismiss]),

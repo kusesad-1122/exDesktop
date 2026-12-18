@@ -1,7 +1,9 @@
 //! Account-scoped storage. A single worker owns SQLite and its WAL connection.
 mod messages;
+mod plugins;
 mod settings;
 pub use messages::{Deletion, Message, MessageMetadata, Snapshot};
+pub use plugins::{PluginAuditEntry, PluginPermissionRecord, PluginRecord};
 use rusqlite::{Connection, TransactionBehavior};
 pub use settings::{PresetSource, RadarHit};
 use std::{path::PathBuf, thread, time::Duration};
@@ -46,9 +48,14 @@ fn connect(path: PathBuf) -> Result<Connection> {
         0 => {
             tx.execute_batch(include_str!("v1.sql"))?;
             tx.execute_batch(include_str!("v2.sql"))?;
+            tx.execute_batch(include_str!("v3.sql"))?;
         }
-        1 => tx.execute_batch(include_str!("v2.sql"))?,
-        2 => {}
+        1 => {
+            tx.execute_batch(include_str!("v2.sql"))?;
+            tx.execute_batch(include_str!("v3.sql"))?;
+        }
+        2 => tx.execute_batch(include_str!("v3.sql"))?,
+        3 => {}
         v => return Err(Error::Version(v)),
     }
     tx.commit()?;
@@ -149,13 +156,13 @@ mod tests {
                         ))
                     })?;
                     println!("WAL, sync, FK, busy ms, schema, FTS5 = {v:?}");
-                    assert_eq!(v, ("wal".into(), 1, 1, 5000, 2, 1));
+                    assert_eq!(v, ("wal".into(), 1, 1, 5000, 3, 1));
                     Ok(())
                 })
                 .await?;
         }
-        Connection::open(&path)?.execute_batch("PRAGMA user_version=3")?;
-        assert!(matches!(Store::open(path).await, Err(Error::Version(3))));
+        Connection::open(&path)?.execute_batch("PRAGMA user_version=4")?;
+        assert!(matches!(Store::open(path).await, Err(Error::Version(4))));
         Ok(())
     }
 }
