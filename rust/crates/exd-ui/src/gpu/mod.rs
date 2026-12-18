@@ -4,6 +4,7 @@ mod kawase;
 pub(crate) mod media;
 mod verify;
 
+pub use compositor::mark_startup;
 pub(crate) use compositor::{Renderer, frame_info, take_metrics};
 pub(crate) use kawase::Glass;
 pub use media::check_frame as check_media_frame;

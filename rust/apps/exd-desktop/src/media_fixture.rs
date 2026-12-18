@@ -25,15 +25,18 @@ const PHOTOS: usize = 40;
 pub(crate) struct Samples {
     pub root: PathBuf,
     pub photos: Vec<(PathBuf, u32, u32)>,
+    _temporary: Option<tempfile::TempDir>,
 }
 
 impl Samples {
     pub fn prepare() -> Result<Self> {
-        let root = std::env::var_os("EXD_MEDIA_FIXTURE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/phase4/generated")
-            });
+        let (root, temporary) = match std::env::var_os("EXD_MEDIA_FIXTURE_DIR") {
+            Some(path) => (PathBuf::from(path), None),
+            None => {
+                let directory = tempfile::tempdir()?;
+                (directory.path().to_owned(), Some(directory))
+            }
+        };
         fs::create_dir_all(&root)?;
         let mut photos = Vec::with_capacity(PHOTOS);
         for i in 0..PHOTOS {
@@ -47,7 +50,11 @@ impl Samples {
             }
             photos.push((path, width, height));
         }
-        let result = Self { root, photos };
+        let result = Self {
+            root,
+            photos,
+            _temporary: temporary,
+        };
         result.stickers()?;
         result.movies()?;
         Ok(result)

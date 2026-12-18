@@ -37,7 +37,8 @@ git -C "$src" diff --quiet HEAD -- || { echo "Modified TDLib source in $src" >&2
 prefix=${CONDA_PREFIX:?missing Pixi environment}
 cmake -S "$src" -B "$build" -G Ninja \
     -DCMAKE_BUILD_TYPE=MinSizeRel -DTD_ENABLE_PCH=ON \
-    -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_PREFIX_PATH="$prefix" \
+    -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+    -DCMAKE_PREFIX_PATH="$prefix" \
     -DOPENSSL_ROOT_DIR="$prefix" -DZLIB_ROOT="$prefix" \
     -DCMAKE_BUILD_RPATH="@loader_path" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-headerpad_max_install_names"
 cmake --build "$build" --target tdjson --parallel "${TDLIB_JOBS:-6}"

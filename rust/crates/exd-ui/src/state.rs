@@ -405,6 +405,7 @@ impl State {
                 options.scene,
                 crate::FixtureScene::Chat
                     | crate::FixtureScene::PluginChat
+                    | crate::FixtureScene::PluginHistory
                     | crate::FixtureScene::PluginStreamer
             ) {
             DialogFilter::Groups
@@ -1568,7 +1569,7 @@ impl State {
                 crate::FixtureScene::PluginAudit => {
                     self.plugins.loaded && self.plugins.audit_loaded
                 }
-                crate::FixtureScene::PluginChat => {
+                crate::FixtureScene::PluginChat | crate::FixtureScene::PluginHistory => {
                     self.plugins.loaded
                         && self.chat.is_some()
                         && self

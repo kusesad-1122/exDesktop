@@ -17,7 +17,7 @@ use exd_ui::{FixtureScene, Mode};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: exd-desktop [--check-plugins | --plugin-fixture [--scene plugins|audit|chat|streamer] [--screenshot PATH] [--exit-after SECONDS] | --check-media-gpu | --check-gpu | --gpu-bench | --media-fixture [--scene chat|lightbox|streamer] [--screenshot PATH] [--exit-after SECONDS] | --media-bench | --ui-fixture [--scene home|chat|settings|appearance|privacy] [--exit-after SECONDS] | --idle-check | --check-tdlib | --dry-smoke [--with-tgws] | --headless-login [--qr] [--account-id ID]]";
+const USAGE: &str = "usage: exd-desktop [--check-plugins | --plugin-fixture [--scene plugins|audit|chat|history|streamer] [--screenshot PATH] [--exit-after SECONDS] | --check-media-gpu | --check-gpu | --gpu-bench | --media-fixture [--scene chat|lightbox|streamer] [--screenshot PATH] [--exit-after SECONDS] | --media-bench | --ui-fixture [--scene home|chat|settings|appearance|privacy] [--exit-after SECONDS] | --idle-check | --check-tdlib | --dry-smoke [--with-tgws] | --headless-login [--qr] [--account-id ID]]";
 
 fn diagnostics(root: &Path) -> Result<tracing_appender::non_blocking::WorkerGuard> {
     let logs = exd_core::install_diagnostics(root)?;
@@ -27,6 +27,7 @@ fn diagnostics(root: &Path) -> Result<tracing_appender::non_blocking::WorkerGuar
 }
 
 fn main() -> Result {
+    exd_ui::gpu::mark_startup();
     let mut args = env::args().skip(1);
     let command = args.next();
     let runtime = tokio::runtime::Builder::new_multi_thread()

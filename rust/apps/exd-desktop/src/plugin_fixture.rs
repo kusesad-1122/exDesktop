@@ -21,6 +21,7 @@ use crate::{
 };
 
 const CHAT: i64 = -430;
+const HISTORY_MESSAGES: i64 = 10_000;
 const EPOCH: i64 = 1_788_320_000;
 
 fn message(id: i64, text: String, is_outgoing: bool) -> Message {
@@ -167,14 +168,24 @@ pub(crate) async fn run(
         message(6, confirmation, true),
         message(7, custom, true),
     ];
+    if scene == FixtureScene::PluginHistory {
+        messages.extend((8..=HISTORY_MESSAGES).map(|id| {
+            message(
+                id,
+                format!("本地历史消息 {id} · 字数统计已启用"),
+                id % 2 == 0,
+            )
+        }));
+    }
     privacy.ingest_history(&messages).await?;
+    let last_id = messages.last().ok_or("missing plugin fixture messages")?.id;
     let chat = Chat {
         id: CHAT,
         title: "exDesktop · 插件验证".into(),
         view_as_topics: false,
         unread_count: 0,
         unread_mentions: 0,
-        last_read_inbox_message_id: 7,
+        last_read_inbox_message_id: last_id,
         kind: ChatType::Supergroup { is_channel: false },
         last_message: messages.last().cloned(),
         positions: vec![ChatPosition {
@@ -207,7 +218,7 @@ pub(crate) async fn run(
         .await?;
     if matches!(
         scene,
-        FixtureScene::PluginChat | FixtureScene::PluginStreamer
+        FixtureScene::PluginChat | FixtureScene::PluginHistory | FixtureScene::PluginStreamer
     ) {
         history(&out, &messages, false).await?;
     }
@@ -224,7 +235,7 @@ pub(crate) async fn run(
     out.send(Update::Status("本地插件夹具已就绪".into()))
         .await?;
 
-    let mut next_id = 8;
+    let mut next_id = last_id + 1;
     loop {
         let request = tokio::select! {
             request = commands.recv() => request,

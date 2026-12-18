@@ -63,6 +63,8 @@ pub enum FixtureScene {
     PluginAudit,
     /// Show the results of real plugin hooks in a local chat fixture.
     PluginChat,
+    /// Load a virtualized 10,000-message chat with both built-in plugins active.
+    PluginHistory,
     /// Show the same local plugin conversation with streamer masking enabled.
     PluginStreamer,
 }
@@ -80,7 +82,11 @@ impl FixtureScene {
     pub fn is_plugin(self) -> bool {
         matches!(
             self,
-            Self::Plugins | Self::PluginAudit | Self::PluginChat | Self::PluginStreamer
+            Self::Plugins
+                | Self::PluginAudit
+                | Self::PluginChat
+                | Self::PluginHistory
+                | Self::PluginStreamer
         )
     }
 }

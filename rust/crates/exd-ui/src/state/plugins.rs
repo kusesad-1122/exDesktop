@@ -138,6 +138,7 @@ pub(crate) struct PluginUi {
     decoration_pending: Option<(u64, Vec<i64>)>,
     menu_pending: Option<u64>,
     menu_invoked: bool,
+    history_sample_ready: bool,
 }
 
 impl PluginUi {
@@ -181,6 +182,7 @@ impl PluginUi {
             decoration_pending: None,
             menu_pending: None,
             menu_invoked: false,
+            history_sample_ready: false,
         }
     }
 
@@ -743,6 +745,31 @@ impl State {
                             })
                             .unwrap_or_default();
                         self.plugins.decorations.insert(id, badges);
+                    }
+                    if self.scene == FixtureScene::PluginHistory
+                        && !self.plugins.history_sample_ready
+                        && self
+                            .plugins
+                            .decorations
+                            .values()
+                            .any(|items| !items.is_empty())
+                    {
+                        self.plugins.history_sample_ready = true;
+                        let enabled = self
+                            .plugins
+                            .catalog
+                            .iter()
+                            .filter(|item| item.enabled)
+                            .count();
+                        println!(
+                            "plugin_history_ready messages={} enabled_plugins={enabled} decorated_rows={}",
+                            self.history.len(),
+                            self.plugins
+                                .decorations
+                                .values()
+                                .filter(|items| !items.is_empty())
+                                .count()
+                        );
                     }
                     self.sync_plugin_decorations();
                 }

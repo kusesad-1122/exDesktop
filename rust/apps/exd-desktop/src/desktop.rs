@@ -170,6 +170,7 @@ pub(crate) fn plugin_fixture(
                     Some("plugins") => FixtureScene::Plugins,
                     Some("audit") => FixtureScene::PluginAudit,
                     Some("chat") => FixtureScene::PluginChat,
+                    Some("history") => FixtureScene::PluginHistory,
                     Some("streamer") => FixtureScene::PluginStreamer,
                     _ => return Err(crate::USAGE.into()),
                 };

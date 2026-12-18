@@ -1,0 +1,97 @@
+name: exDesktop-rs macOS
+
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/rust-rewrite
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-macos-build.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-macos-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      TDLIB_JOBS: '3'
+    defaults:
+      run:
+        working-directory: rust
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Select Rust toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup override set stable
+          rustc --version
+
+      - name: Install locked Pixi environment
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.85.0
+          working-directory: rust
+          locked: true
+          cache: true
+
+      - name: Cache TDLib
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: rust/vendor/tdlib/${{ matrix.arch }}
+          key: tdlib-${{ matrix.runner }}-${{ hashFiles('rust/scripts/tdlib.rev', 'rust/scripts/build_tdlib.sh', 'rust/pixi.lock') }}
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ matrix.runner }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.runner }}-
+
+      - name: Build TDLib
+        run: scripts/build_tdlib.sh
+
+      - name: Check workspace
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
+          cargo test --locked --workspace
+
+      - name: Package and verify
+        run: scripts/package_macos.sh --arch "${{ matrix.arch }}" --dmg
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: exDesktop-rs-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            rust/target/dist/exDesktop-rs-macos-${{ matrix.arch }}.dmg
+            rust/target/dist/exDesktop-rs-macos-${{ matrix.arch }}.zip
+            rust/target/dist/SHA256SUMS

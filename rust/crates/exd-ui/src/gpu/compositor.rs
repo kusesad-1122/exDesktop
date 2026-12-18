@@ -1,6 +1,6 @@
 //! Iced rendering with Metal-only selection on macOS and copyable GPU bands.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -34,6 +34,12 @@ pub(crate) struct FrameInfo {
 thread_local! {
     static METRICS: RefCell<Vec<FrameInfo>> = const { RefCell::new(Vec::new()) };
     static LAST: RefCell<Option<FrameInfo>> = const { RefCell::new(None) };
+    static STARTUP: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Start timing the first successful surface present from the desktop entry point.
+pub fn mark_startup() {
+    STARTUP.set(Some(Instant::now()));
 }
 
 pub(crate) fn take_metrics() -> Vec<FrameInfo> {
@@ -320,6 +326,12 @@ impl graphics::Compositor for Compositor {
         super::media::complete_video_frame(&self.queue);
         on_pre_present();
         frame.present();
+        if let Some(start) = STARTUP.take() {
+            println!(
+                "window_first_present elapsed_ms={:.3} size={width}x{height}",
+                start.elapsed().as_secs_f64() * 1000.
+            );
+        }
         METRICS.with_borrow_mut(|metrics| {
             if metrics.len() == 2048 {
                 metrics.clear();
