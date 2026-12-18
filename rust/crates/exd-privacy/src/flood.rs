@@ -27,9 +27,10 @@ fn classify(message: &Message) -> Option<Candidate> {
         return None;
     }
     match &message.content {
-        Content::Sticker | Content::Animation { .. } | Content::VideoNote | Content::Dice => {
-            Some(Candidate::Noise)
-        }
+        Content::Sticker { .. }
+        | Content::Animation { .. }
+        | Content::VideoNote { .. }
+        | Content::Dice => Some(Candidate::Noise),
         Content::Text { text } => {
             let text = text.text.trim();
             if text.is_empty() || text.chars().count() > MAX_TEXT {

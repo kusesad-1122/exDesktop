@@ -5,11 +5,12 @@ members = ["crates/*", "apps/exd-desktop"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.92"
 publish = false
 
 [workspace.dependencies]
 exd-ui = { path = "crates/exd-ui" }
+exd-media = { path = "crates/exd-media" }
 iced = { version = "0.14", default-features = false, features = ["wgpu-bare", "advanced", "tokio", "advanced-shaping", "crisp", "svg", "x11", "wayland"] }
 iced_wgpu = { version = "0.14", default-features = false }
 wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
@@ -19,6 +20,14 @@ pulldown-cmark = { version = "0.13", default-features = false }
 fontdb = "0.23"
 ttf-parser = "0.25"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+rasterlottie = { version = "0.3.0", default-features = false }
+flate2 = "1"
+ogg = "0.9"
+opus-decoder = "0.1"
+cc = "1"
+metal = "0.32"
+foreign-types = "0.5"
 aes = "0.8"
 ctr = "0.9"
 sha2 = "0.10"

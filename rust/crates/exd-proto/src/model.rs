@@ -429,6 +429,16 @@ pub struct File {
     pub expected_size: i64,
     /// Native cache status.
     pub local: LocalFile,
+    /// Stable remote identity, when the native client has the remote file.
+    #[serde(default)]
+    pub remote: Option<RemoteFile>,
+}
+
+/// Stable remote file identity used for account-local cache keys.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RemoteFile {
+    /// A unique identifier for this encoded file rendition.
+    pub unique_id: String,
 }
 
 /// Native cache and download progress.
@@ -464,6 +474,17 @@ pub struct Photo {
     pub sizes: Vec<PhotoSize>,
 }
 
+/// Thumbnail rendition reported by TDLib.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Thumbnail {
+    /// Thumbnail width in pixels.
+    pub width: i32,
+    /// Thumbnail height in pixels.
+    pub height: i32,
+    /// Downloadable thumbnail.
+    pub file: File,
+}
+
 /// Video metadata and file state.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Video {
@@ -472,7 +493,125 @@ pub struct Video {
     /// Content type, if supplied.
     pub mime_type: String,
     /// Original filename.
+    #[serde(default)]
     pub file_name: String,
+    /// Runtime in seconds.
+    #[serde(default)]
+    pub duration: i32,
+    /// Video pixels, horizontally.
+    #[serde(default)]
+    pub width: i32,
+    /// Video pixels, vertically.
+    #[serde(default)]
+    pub height: i32,
+    /// Low-resolution preview.
+    #[serde(default)]
+    pub thumbnail: Option<Thumbnail>,
+}
+
+/// Telegram sticker encoding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "@type")]
+pub enum StickerFormat {
+    /// Static WebP.
+    #[default]
+    #[serde(rename = "stickerFormatWebp")]
+    Webp,
+    /// Gzip Lottie animation.
+    #[serde(rename = "stickerFormatTgs")]
+    Tgs,
+    /// Video sticker, typically VP9 with alpha.
+    #[serde(rename = "stickerFormatWebm")]
+    Webm,
+    /// An encoding the client does not recognize.
+    #[serde(other)]
+    Other,
+}
+
+/// A sticker and its source file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Sticker {
+    /// Encoded format.
+    #[serde(default)]
+    pub format: StickerFormat,
+    /// Sticker width.
+    #[serde(default)]
+    pub width: i32,
+    /// Sticker height.
+    #[serde(default)]
+    pub height: i32,
+    /// Low-resolution preview.
+    #[serde(default)]
+    pub thumbnail: Option<Thumbnail>,
+    /// Encoded sticker source.
+    pub sticker: File,
+}
+
+/// Telegram's square video note.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct VideoNote {
+    /// Runtime in seconds.
+    #[serde(default)]
+    pub duration: i32,
+    /// Side length in pixels.
+    #[serde(default)]
+    pub length: i32,
+    /// Low-resolution preview.
+    #[serde(default)]
+    pub thumbnail: Option<Thumbnail>,
+    /// Encoded video.
+    pub video: File,
+}
+
+/// Voice note metadata and source.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct VoiceNote {
+    /// Runtime in seconds.
+    #[serde(default)]
+    pub duration: i32,
+    /// Encoded voice file.
+    pub voice: File,
+}
+
+/// A recorded or imported audio track.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Audio {
+    /// Runtime in seconds.
+    #[serde(default)]
+    pub duration: i32,
+    /// Track title, if any.
+    #[serde(default)]
+    pub title: String,
+    /// Original filename.
+    #[serde(default)]
+    pub file_name: String,
+    /// Encoded audio file.
+    pub audio: File,
+}
+
+/// An animated GIF or video sent as an animation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Animation {
+    /// Animation runtime in seconds.
+    #[serde(default)]
+    pub duration: i32,
+    /// Canvas width in pixels.
+    #[serde(default)]
+    pub width: i32,
+    /// Canvas height in pixels.
+    #[serde(default)]
+    pub height: i32,
+    /// MIME type from the native client.
+    #[serde(default)]
+    pub mime_type: String,
+    /// Original filename.
+    #[serde(default)]
+    pub file_name: String,
+    /// Preview rendition.
+    #[serde(default)]
+    pub thumbnail: Option<Thumbnail>,
+    /// Encoded animated media.
+    pub animation: File,
 }
 
 /// Document metadata and file state.
@@ -520,16 +659,40 @@ pub enum Content {
     },
     /// Sticker.
     #[serde(rename = "messageSticker")]
-    Sticker,
+    Sticker {
+        /// Native sticker.
+        sticker: Box<Sticker>,
+    },
     /// Animation.
     #[serde(rename = "messageAnimation")]
     Animation {
+        /// Animation file and metadata.
+        animation: Box<Animation>,
         /// Animation caption.
         caption: FormattedText,
     },
     /// Video note.
     #[serde(rename = "messageVideoNote")]
-    VideoNote,
+    VideoNote {
+        /// Note file and metadata.
+        video_note: Box<VideoNote>,
+    },
+    /// Voice message.
+    #[serde(rename = "messageVoiceNote")]
+    VoiceNote {
+        /// Voice file and metadata.
+        voice_note: Box<VoiceNote>,
+        /// Voice caption.
+        caption: FormattedText,
+    },
+    /// Audio track.
+    #[serde(rename = "messageAudio")]
+    Audio {
+        /// Audio file and metadata.
+        audio: Box<Audio>,
+        /// Optional caption.
+        caption: FormattedText,
+    },
     /// Dice or similar animation.
     #[serde(rename = "messageDice")]
     Dice,
@@ -546,7 +709,9 @@ impl Content {
             Self::Photo { caption, .. }
             | Self::Video { caption, .. }
             | Self::Document { caption, .. }
-            | Self::Animation { caption } => Some(caption),
+            | Self::Animation { caption, .. }
+            | Self::VoiceNote { caption, .. }
+            | Self::Audio { caption, .. } => Some(caption),
             _ => None,
         }
     }
@@ -557,9 +722,11 @@ impl Content {
             Self::Photo { .. } => Some("photo"),
             Self::Video { .. } => Some("video"),
             Self::Document { .. } => Some("document"),
-            Self::Sticker => Some("sticker"),
+            Self::Sticker { .. } => Some("sticker"),
             Self::Animation { .. } => Some("animation"),
-            Self::VideoNote => Some("video_note"),
+            Self::VideoNote { .. } => Some("video_note"),
+            Self::VoiceNote { .. } => Some("voice_note"),
+            Self::Audio { .. } => Some("audio"),
             Self::Dice => Some("dice"),
             Self::Text { .. } | Self::Other => None,
         }
@@ -575,6 +742,11 @@ impl Content {
                 .map(|size| &size.photo),
             Self::Video { video, .. } => Some(&video.video),
             Self::Document { document, .. } => Some(&document.document),
+            Self::Sticker { sticker } => Some(&sticker.sticker),
+            Self::VideoNote { video_note } => Some(&video_note.video),
+            Self::VoiceNote { voice_note, .. } => Some(&voice_note.voice),
+            Self::Audio { audio, .. } => Some(&audio.audio),
+            Self::Animation { animation, .. } => Some(&animation.animation),
             _ => None,
         }
     }
